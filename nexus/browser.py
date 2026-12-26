@@ -654,7 +654,7 @@ class BrowserManager:
         if not logins.saved_file(url).exists():
             raise BrowserError("There is no saved login for this site. Send start first.", 409)
         if not logins.server():
-            raise BrowserError("Your server is not set up in browser_data/server.json.", 409)
+            raise BrowserError("Your server is not set up in the .env file. See .env.example.", 409)
         answer = await asyncio.to_thread(logins.send, url)
         if not answer.get("success"):
             raise BrowserError(f"Not sent: {answer.get('error')}", 502)

@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import json
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 from django.test import SimpleTestCase, override_settings
@@ -172,6 +174,15 @@ class LoginTests(SimpleTestCase):
             self.assertEqual(logins.expires("https://a.com"), "2027-01-15")
         with mock.patch.object(logins, "load", return_value=None):
             self.assertIsNone(logins.expires("https://a.com"))
+
+    def test_server_and_key_come_from_env_file(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(logins, "ENV_FILE", Path(folder) / ".env"):
+            self.assertIsNone(logins.server())
+            logins.ENV_FILE.write_text("# note\nNEXUS_SERVER=https://a.com\nNEXUS_API_KEY=k1\n")
+            self.assertEqual(logins.server(), {"address": "https://a.com", "key": "k1"})
+            logins.ENV_FILE.write_text("NEXUS_SERVER=http://a.com\nNEXUS_API_KEY=k1\n")
+            self.assertIsNone(logins.server())
 
     def test_receive_needs_a_login(self):
         for data in ({"action": "receive"}, {"action": "receive", "login": "x"}):

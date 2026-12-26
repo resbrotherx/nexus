@@ -27,7 +27,29 @@ curl https://nexus.resbrotherx.com/api/nexus/open/ \
   -d '{"url": "https://example.com"}'
 ```
 
-In Swagger, press **Authorize** and paste the key once.
+In Swagger, press **Authorize** and paste the key.
+
+## The access key
+
+The key never expires: it works until you make a new one. It is saved in
+`/srv/nexus/.env` on the server, and in `.env` in the project folder on your own
+computer. Both files stay out of GitHub.
+
+These work from any computer that can log in to the server with SSH:
+
+```sh
+# Show the key
+ssh root@SERVER /srv/nexus/app/deploy/key.sh show
+
+# Make a new key, save it on the server and restart Nexus
+ssh root@SERVER /srv/nexus/app/deploy/key.sh new
+```
+
+**A new key stops the old one at once.** Put the new one in `.env` on your own
+computer and in every app that uses Nexus.
+
+Anyone with the key can use the API, including the logins saved on the server. Keep
+it in the backend of your app, never in a web page, a mobile app or GitHub.
 
 ## Run it on your own computer
 
@@ -50,11 +72,7 @@ Tests: `venv/bin/python manage.py test`
 
 A server has no screen to sign in on. Sign in on your own computer (`start`, then
 `finish`) and the login is copied to the server, where every device uses it.
-For this, `browser_data/server.json` on your computer holds the server and its key:
-
-```json
-{"address": "https://nexus.resbrotherx.com", "key": "YOUR_KEY"}
-```
+For this, copy `.env.example` to `.env` on your computer and fill in the key.
 
 Answers show `signed_in` and `login_expires`.
 

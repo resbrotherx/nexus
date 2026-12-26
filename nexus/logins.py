@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 FOLDER = Path(os.environ.get("NEXUS_DATA")
               or Path(__file__).resolve().parent.parent / "browser_data")
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 
 # The sign-in service's own login stays in the Chrome profile. The hidden
@@ -168,12 +169,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def server():
-    """Your own Nexus server: {"address", "key"} in browser_data/server.json."""
+    """Your own Nexus server and its access key, from .env in the project folder."""
     try:
-        saved = json.loads((FOLDER / "server.json").read_text())
-        return saved if saved["address"].startswith("https://") and saved["key"] else None
-    except (OSError, ValueError, KeyError):
+        lines = ENV_FILE.read_text().splitlines()
+    except OSError:
         return None
+    values = {k.strip(): v.strip() for k, _, v in (line.partition("=") for line in lines)}
+    address, key = values.get("NEXUS_SERVER", ""), values.get("NEXUS_API_KEY", "")
+    return {"address": address, "key": key} if address.startswith("https://") and key else None
 
 
 def send(url):
