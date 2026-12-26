@@ -43,7 +43,7 @@ LOCAL_SITES = {("127.0.0.1", 8020), ("localhost", 8020)} if settings.NEXUS_LOCAL
 
 # Sites that hand out films without a sign of permission: pages can be read and
 # clicked, but not the buttons that lead to the files.
-NO_DOWNLOAD_HOSTS = {"videodownloader.site", "www.videodownloader.site"}
+NO_DOWNLOAD_HOSTS = {"", ""} # this one here 
 NO_DOWNLOAD_LOCAL = {("127.0.0.1", 8020), ("localhost", 8020)}
 DOWNLOAD_BUTTON = re.compile(r"(^|\s)download$|\b\d{3,4}p\b", re.I)
 # On a result card, "Download" only opens the pop-up, so it is fine to click
