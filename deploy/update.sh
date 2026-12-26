@@ -5,5 +5,7 @@ cd /srv/nexus/app
 git pull --ff-only origin main
 /srv/nexus/venv/bin/pip install -q -r requirements.txt
 PLAYWRIGHT_BROWSERS_PATH=/srv/nexus/browsers /srv/nexus/venv/bin/playwright install --only-shell chromium
+cp deploy/nexus.service /etc/systemd/system/nexus.service
+systemctl daemon-reload
 systemctl restart nexus
 systemctl --no-pager --lines=0 status nexus

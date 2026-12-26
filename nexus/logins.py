@@ -1,9 +1,10 @@
-"""Saved logins, one per website, kept on this computer.
+"""Saved logins, one per website, kept on this computer or server.
 
 You sign in yourself, in a normal Chrome window with a separate profile. Then
 the login of that website is saved in a private file, which the hidden browser
 uses for that website only.
 """
+import base64
 import contextlib
 import json
 import os
@@ -13,10 +14,14 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-FOLDER = Path(__file__).resolve().parent.parent / "browser_data"
+FOLDER = Path(os.environ.get("NEXUS_DATA")
+              or Path(__file__).resolve().parent.parent / "browser_data")
 CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 
 # The sign-in service's own login stays in the Chrome profile. The hidden
@@ -128,9 +133,73 @@ def only_website(state):
     }
 
 
+def only_site(state, url):
+    """Only what belongs to the website itself, without advertisers' cookies."""
+    site = (urlsplit(url).hostname or "").lower().removeprefix("www.")
+
+    def keep(host):
+        host = (host or "").lower().lstrip(".")
+        return host == site or host.endswith(f".{site}")
+    return {
+        "cookies": [c for c in state["cookies"] if keep(c["domain"])],
+        "origins": [o for o in state["origins"] if keep(urlsplit(o["origin"]).hostname)],
+    }
+
+
+def expires(url):
+    """The day the website's login token ends, or None when it does not say."""
+    state = only_site(load(url) or {"cookies": [], "origins": []}, url)
+    values = [(c["name"], c["value"]) for c in state["cookies"]]
+    values += [(i["name"], i["value"]) for o in state["origins"]
+               for i in o.get("localStorage", [])]
+    ends = []
+    for name, value in values:
+        token = re.search(r"eyJ[\w-]+\.(eyJ[\w-]+)\.[\w-]+", value)
+        if token and re.search(r"auth|token|session|jwt", name, re.I):
+            with contextlib.suppress(ValueError, KeyError, TypeError, OverflowError):
+                part = token[1] + "=" * (-len(token[1]) % 4)
+                ends.append(float(json.loads(base64.urlsafe_b64decode(part))["exp"]))
+    return datetime.fromtimestamp(max(ends), UTC).strftime("%Y-%m-%d") if ends else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None  # The login and the key go to your own server only.
+
+
+def server():
+    """Your own Nexus server: {"address", "key"} in browser_data/server.json."""
+    try:
+        saved = json.loads((FOLDER / "server.json").read_text())
+        return saved if saved["address"].startswith("https://") and saved["key"] else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def send(url):
+    """Copy the saved login of the website to your server. Returns its answer."""
+    to = server()
+    body = {"action": "receive", "url": url, "login": only_site(load(url), url)}
+    request = urllib.request.Request(
+        to["address"].rstrip("/") + "/api/nexus/login/", json.dumps(body).encode(),
+        {"Content-Type": "application/json", "X-API-Key": to["key"], "User-Agent": "Nexus/1.0"})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=90) as answer:
+            return json.load(answer)
+    except urllib.error.HTTPError as e:
+        try:
+            told = json.load(e)
+            return {"success": False, "error": told.get("error") or told.get("detail") or str(told)}
+        except (ValueError, AttributeError):
+            return {"success": False, "error": f"The server answered {e.code}."}
+    except (OSError, ValueError) as e:
+        return {"success": False, "error": f"The server could not be reached: {e}"}
+
+
 def save(url, state):
-    """Write the login so that only this Mac user can read it."""
+    """Write the login so that only this user can read it."""
     target = saved_file(url)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     draft = target.with_suffix(".new")
     with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
         json.dump(only_website(state), file)

@@ -9,8 +9,13 @@ Group=nexus
 WorkingDirectory=/srv/nexus/app
 EnvironmentFile=/srv/nexus/.env
 RuntimeDirectory=nexus
+# Saved logins: /var/lib/nexus, readable by Nexus only.
+StateDirectory=nexus
+StateDirectoryMode=0700
+Environment=NEXUS_DATA=/var/lib/nexus
+UMask=0077
 # One worker on purpose: it owns the one hidden browser.
-ExecStart=/srv/nexus/venv/bin/gunicorn config.wsgi:application --bind unix:/run/nexus/nexus.sock --workers 1 --threads 8 --timeout 130 --access-logfile - --error-logfile -
+ExecStart=/srv/nexus/venv/bin/gunicorn config.wsgi:application --bind unix:/run/nexus/nexus.sock --umask 0 --workers 1 --threads 8 --timeout 130 --access-logfile - --error-logfile -
 Restart=always
 RestartSec=3
 

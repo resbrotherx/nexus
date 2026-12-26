@@ -69,9 +69,17 @@ class RunSerializer(OpenSerializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    action = serializers.ChoiceField(choices=["start", "finish", "status", "forget"])
+    action = serializers.ChoiceField(choices=[
+        "start", "finish", "status", "send", "forget", "receive"])
     url = serializers.CharField(
         required=False, default=SITE, help_text="The website to sign in to.")
+    login = serializers.JSONField(
+        required=False, write_only=True, help_text="Only for receive, which send uses.")
+
+    def validate(self, data):
+        if data["action"] == "receive" and not isinstance(data.get("login"), dict):
+            raise serializers.ValidationError({"login": "receive needs a login."})
+        return data
 
 
 def with_search(url, words):
@@ -147,8 +155,9 @@ def browser_open(data):
 @browser_api(
     LoginSerializer,
     "Save your login of a website. start opens a Chrome window to sign in, finish "
-    "saves the login, status checks whether you are still signed in, forget deletes it.",
+    "saves the login, status checks whether you are still signed in, send copies the login to your server, forget "
+    "deletes it. On a server, only status and forget are for you.",
     {name.capitalize(): {"action": name, "url": SITE}
-     for name in ("start", "finish", "status", "forget")})
+     for name in ("start", "finish", "status", "send", "forget")})
 def browser_login(data):
-    return manager.run(manager.login(data["action"], data["url"]))
+    return manager.run(manager.login(data["action"], data["url"], data.get("login")))

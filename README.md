@@ -17,7 +17,7 @@ All are `POST` with a JSON body.
 | `/api/nexus/open/` | Text of a page, and everything that can be clicked | `{"url": "https://example.com"}` |
 | `/api/nexus/run/` | Clicks and types, then returns the network answers and the pop-up | `{"url": "https://example.com", "clicks": ["More"], "filter": "api"}` |
 | `/api/nexus/products/` | Only the products of a page, with paging | `{"url": "https://example.com", "search": "shirt", "page": 1}` |
-| `/api/nexus/login/` | Saves your own login of a site (only on your own computer) | `{"action": "start", "url": "https://example.com"}` |
+| `/api/nexus/login/` | Saves your own login of a site on your own computer, and `send` copies it to your server | `{"action": "start", "url": "https://example.com"}` |
 
 On a server, every request needs the access key:
 
@@ -45,6 +45,18 @@ venv/bin/python manage.py runserver 8010
 Open http://127.0.0.1:8010/api/docs/. No key is needed there.
 
 Tests: `venv/bin/python manage.py test`
+
+## Saved login on the server
+
+A server has no screen to sign in on. Sign in on your own computer (`start`, then
+`finish`) and the login is copied to the server, where every device uses it.
+For this, `browser_data/server.json` on your computer holds the server and its key:
+
+```json
+{"address": "https://nexus.resbrotherx.com", "key": "YOUR_KEY"}
+```
+
+Answers show `signed_in` and `login_expires`.
 
 ## Server
 

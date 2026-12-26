@@ -70,6 +70,11 @@ SIGNED_OUT = {
     "login_message": "The site signed you out. A Chrome window opened: sign in there, "
                      "then send this request again.",
 }
+SIGNED_OUT_ON_SERVER = {
+    "signed_in": False,
+    "login_message": "The site signed you out. Sign in again with Nexus on your own "
+                     "computer (login: start, then finish). That also renews it here.",
+}
 SIGN_IN = re.compile(r"\b(log ?in|sign ?in)\b", re.I)
 
 # Numbers what a visitor could click or type into, and keeps the real elements
@@ -571,14 +576,16 @@ class BrowserManager:
 
     # -- Saved logins ------------------------------------------------------
 
-    async def login(self, action, url):
+    async def login(self, action, url, state=None):
         await self.check(url, "")
         if action in ("start", "finish") and not logins.has_screen():
             raise BrowserError(
                 "This server has no screen, so it cannot open a login window. "
                 "Use login on your own computer.", 501)
         work = {"start": self.start_login, "finish": self.finish_login,
-                "status": self.login_status, "forget": self.forget_login}
+                "status": self.login_status, "forget": self.forget_login, "send": self.send_login}
+        if action == "receive":
+            return await self.receive_login(url, state)
         return await work[action](url)
 
     async def look_after_login(self, url, page):
@@ -626,8 +633,11 @@ class BrowserManager:
         self.signed_in[site_of(url)] = button is None
         if button is None:
             logins.remember_signed_in(url)
+        sent = {}
+        if button is None and logins.server():
+            sent = {"server": await asyncio.to_thread(logins.send, url)}
         return {
-            "window_open": False, "login_saved": True, "looks_signed_in": button is None,
+            **sent, "window_open": False, "login_saved": True, "looks_signed_in": button is None,
             "next": "Use products, run and open as usual: they use this login by themselves."
             if button is None else
             f'The page still shows "{button}", so you may not be signed in. Send start again.',
@@ -636,7 +646,42 @@ class BrowserManager:
     async def login_status(self, url):
         saved = logins.saved_file(url).exists()
         return {"window_open": logins.window_process(url) is not None,
-                "login_saved": saved, "signed_in": saved and await self.still_signed_in(url)}
+                "login_saved": saved, "signed_in": saved and await self.still_signed_in(url),
+                "login_expires": logins.expires(url)}
+
+    async def send_login(self, url):
+        """Copy the login from this computer to your server."""
+        if not logins.saved_file(url).exists():
+            raise BrowserError("There is no saved login for this site. Send start first.", 409)
+        if not logins.server():
+            raise BrowserError("Your server is not set up in browser_data/server.json.", 409)
+        answer = await asyncio.to_thread(logins.send, url)
+        if not answer.get("success"):
+            raise BrowserError(f"Not sent: {answer.get('error')}", 502)
+        return {"server": answer}
+
+    async def receive_login(self, url, state):
+        """Keep a login that was sent here, if the site accepts it."""
+        before = logins.load(url)
+        try:
+            logins.save(url, logins.only_site(state, url))
+            signed_in = await self.still_signed_in(url)
+        except (KeyError, TypeError, AttributeError, ValueError):
+            signed_in = None
+        except PlaywrightError:
+            signed_in = None
+        if not signed_in:
+            if before:
+                logins.save(url, before)
+            else:
+                logins.forget(url)
+            raise BrowserError(
+                "This is not a login that can be used." if signed_in is None else
+                "The site did not accept this login here, so it was not kept.", 422)
+        logins.remember_signed_in(url)
+        self.signed_in[site_of(url)] = True
+        self.forget_answers()
+        return {"login_saved": True, "signed_in": True, "login_expires": logins.expires(url)}
 
     async def still_signed_in(self, url):
         async with self.visit(url, "") as visit:
@@ -658,13 +703,16 @@ class BrowserManager:
         result = await work()
         if not (logins.saved_file(url).exists() and logins.was_signed_in(url)):
             return result, {}
+        good = {"signed_in": True, "login_expires": logins.expires(url)}
         if self.signed_in.get(site_of(url), True):
-            return result, {"signed_in": True}
+            return result, good
         async with self.login_lock:
             if logins.window_process(url):
                 return result, SIGNED_OUT
             if await self.still_signed_in(url):  # The page was only slow.
-                return result, {"signed_in": True}
+                return result, good
+            if not logins.has_screen():
+                return result, SIGNED_OUT_ON_SERVER
             # The login may still be good in the Chrome profile.
             renewed = (await self.finish_login(url))["looks_signed_in"]
             if not renewed:
@@ -673,7 +721,7 @@ class BrowserManager:
                               "Sign in, in the window that opened.")
                 self.signed_in[site_of(url)] = False
                 return result, SIGNED_OUT
-        return await work(), {"signed_in": True}
+        return await work(), good
 
     async def forget_login(self, url):
         if not await asyncio.to_thread(logins.close_window, url):

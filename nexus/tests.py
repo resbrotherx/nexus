@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import json
+from unittest import mock
 
 from django.test import SimpleTestCase, override_settings
 
@@ -151,6 +154,29 @@ class LoginTests(SimpleTestCase):
         kept = logins.only_website(state)
         self.assertEqual([c["domain"] for c in kept["cookies"]], ["shop.com", "notgoogle.com"])
         self.assertEqual(kept["origins"], [{"origin": "https://shop.com"}])
+
+    def test_only_the_site_itself_is_sent(self):
+        state = {"cookies": [{"domain": d} for d in (
+                     "shop.com", ".shop.com", "api.shop.com", "ads.net", "notshop.com")],
+                 "origins": [{"origin": "https://shop.com"}, {"origin": "https://ads.net"}]}
+        kept = logins.only_site(state, "https://www.shop.com/x")
+        self.assertEqual([c["domain"] for c in kept["cookies"]],
+                         ["shop.com", ".shop.com", "api.shop.com"])
+        self.assertEqual(kept["origins"], [{"origin": "https://shop.com"}])
+
+    def test_expiry_is_read_from_the_token(self):
+        part = base64.urlsafe_b64encode(json.dumps({"exp": 1800000000}).encode()).decode().strip("=")
+        state = {"cookies": [{"domain": "a.com", "name": "auth_token",
+                              "value": f"eyJhbGciOiJ9.{part}.sig"}], "origins": []}
+        with mock.patch.object(logins, "load", return_value=state):
+            self.assertEqual(logins.expires("https://a.com"), "2027-01-15")
+        with mock.patch.object(logins, "load", return_value=None):
+            self.assertIsNone(logins.expires("https://a.com"))
+
+    def test_receive_needs_a_login(self):
+        for data in ({"action": "receive"}, {"action": "receive", "login": "x"}):
+            self.assertEqual(self.client.post(
+                "/api/nexus/login/", data, content_type="application/json").status_code, 400)
 
     def test_each_site_has_its_own_folder(self):
         self.assertNotEqual(logins.site_folder("https://a.com"), logins.site_folder("https://b.com"))
