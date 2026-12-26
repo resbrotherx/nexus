@@ -160,12 +160,23 @@ def one_product(answer):
     return None
 
 
+def search_words(name):
+    """A name without its seasons: the site finds "From S1-S4" only as "From"."""
+    return re.sub(r"\s+S\d+(\s*-\s*S?\d+)?\s*$", "", name) or name
+
+
 def cards_named(page, name):
     """The result cards with this name, those with exactly this name first."""
     def longer(card):
         return not re.match(r"\s*(\d{4}\b|$)", card["text"].split(name, 1)[1])
     return sorted((e for e in page["elements"] if e["type"] == "clickable"
                    and not e.get("in_popup") and name in e["text"]), key=longer)
+
+
+def cards_of(page, name):
+    """The cards to try for a product. Some series have a card per season instead."""
+    cards = cards_named(page, name)
+    return cards + [c for c in cards_named(page, search_words(name)) if c not in cards]
 
 
 def pick_episode(details, season, episode=None):

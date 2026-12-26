@@ -106,8 +106,7 @@ class ProductListTests(SimpleTestCase):
         self.assertEqual([c["id"] for c in product_list.cards_named(page, "Hope")], [2, 1])
 
     def test_product_refuses_bad_data(self):
-        for bad in ("", "subjectId=a/b", "subjectId=27&ep=2", "subjectId=27&se=-1",
-                    "subjectId=27&full=maybe"):
+        for bad in ("", "subjectId=a/b", "subjectId=27&ep=2", "subjectId=27&se=-1"):
             self.assertEqual(self.client.get(f"/api/nexus/product/?{bad}").status_code, 400, bad)
 
     def test_season_and_episode_are_picked(self):
@@ -145,8 +144,47 @@ class SearchTests(SimpleTestCase):
                          "https://a.com/shop?x=1&q=new")
         self.assertEqual(with_search("https://a.com/?q=old", " "), "https://a.com/?q=old")
 
+    def test_seasons_are_left_out_of_the_search(self):
+        for name, words in (("From S1-S4", "From"), ("Breaking Bad S5", "Breaking Bad"),
+                            ("Avatar", "Avatar"), ("Miss S", "Miss S"), ("S1", "S1")):
+            self.assertEqual(product_list.search_words(name), words)
+
+
+class ClickProductTests(SimpleTestCase):
+    def open(self, answers):
+        """The cards that were clicked, when each click brings the next answer."""
+        page = {"elements": [{"id": i, "type": "clickable", "text": "Hope"} for i in (1, 2)]}
+        visit = mock.MagicMock(url="https://a.com")
+        visit.read = visit.settle = visit.page.goto = mock.AsyncMock()
+        visit.click = mock.AsyncMock()
+        visit.close_notice = mock.AsyncMock(return_value=page)
+        visit.calls = lambda: answers[visit.click.await_count - 1]
+        asyncio.run(manager.click_product(visit, {"id": "27", "name": "Hope"}))
+        return [c.args[0] for c in visit.click.await_args_list]
+
+    def answer(self, number):
+        return [{"response": {"data": {"subject": {
+            "subjectId": number, "title": "Hope", "cover": {"url": "https://a.com/x.jpg"}}}}}]
+
+    def test_another_product_with_the_same_name_is_skipped(self):
+        self.assertEqual(self.open([self.answer("5"), self.answer("27")]), [1, 2])
+
+    def test_a_slow_answer_is_tried_again_on_the_same_card(self):
+        self.assertEqual(self.open([[], self.answer("27")]), [1, 1])
+
+    def test_a_card_that_never_answers_is_passed(self):
+        self.assertEqual(self.open([[], [], self.answer("27")]), [1, 1, 2])
+
 
 class FindTests(SimpleTestCase):
+    def test_a_card_per_season_is_found_after_the_full_name(self):
+        page = {"elements": [
+            {"id": i, "type": "clickable", "text": text}
+            for i, text in enumerate(("From 2020", "From S1-S4 2022", "Other"))]}
+        self.assertEqual([c["id"] for c in product_list.cards_of(page, "From S1-S4")], [1, 0])
+        page["elements"][1]["text"] = "From S2 2022"
+        self.assertEqual([c["id"] for c in product_list.cards_of(page, "From S1-S4")], [0, 1])
+
     def test_whole_text_wins_over_part(self):
         page = {"elements": [{"id": 1, "text": "Women"}, {"id": 2, "text": "Men"}]}
         self.assertEqual(Visit.find(page, "men")["id"], 2)
@@ -256,29 +294,36 @@ class ProductInputTests(SimpleTestCase):
         return serializer.validated_data
 
     def test_all_spellings_mean_the_same(self):
-        wanted = {"subjectId": "27", "detailPath": "a-b", "se": 2, "ep": 3, "full": False}
+        wanted = {"subjectId": "27", "detailPath": "a-b", "se": 2, "ep": 3}
         self.assertEqual(self.read(subjectId="27", detailPath="a-b", se="2", ep="3"), wanted)
         self.assertEqual(self.read(id="27", detail_path="a-b", season=2, episode=3), wanted)
 
     def test_film_has_season_zero(self):
         self.assertEqual(self.read(subjectId="27", se="0", ep="0", detailPath=""),
-                         {"subjectId": "27", "full": False})
+                         {"subjectId": "27"})
 
     def test_codecs_are_accepted(self):
         self.assertEqual(self.read(**{"subjectId": "27", "supportCodecs[h264]": "1"})["subjectId"], "27")
 
-    def test_full_also_clicks_through_the_site(self):
+    def get(self, **clicked):
         product = {"id": "27", "detail_path": "a", "name": "N", "image": None, "details": {"x": 1}}
         with mock.patch.object(manager, "with_login", lambda url, work: work()), \
                 mock.patch.object(manager, "run", lambda c: (asyncio.run(c), {})), \
                 mock.patch.object(manager, "product", mock.AsyncMock(return_value=product)), \
-                mock.patch.object(manager, "open_product",
-                                  mock.AsyncMock(return_value={"popup": "P"})) as clicked:
-            answer = self.client.get("/api/nexus/product/?subjectId=27").json()
-            self.assertEqual((answer["name"], "popup" in answer, clicked.await_count), ("N", False, 0))
-            answer = self.client.get("/api/nexus/product/?subjectId=27&full=true").json()
-            self.assertEqual((answer["details"], answer["popup"]), ({"x": 1}, "P"))
+                mock.patch.object(manager, "open_product", mock.AsyncMock(**clicked)):
+            return self.client.get("/api/nexus/product/?subjectId=27")
+
+    def test_everything_comes_in_one_answer(self):
+        answer = self.get(return_value={"popup": "P"}).json()
+        self.assertEqual((answer["name"], answer["details"], answer["popup"]), ("N", {"x": 1}, "P"))
         self.assertEqual(self.client.post("/api/nexus/product/").status_code, 405)
+
+    def test_details_are_kept_when_the_popup_fails(self):
+        for error in (browser.BrowserError("Not shown", 404), browser.PlaywrightTimeout("x"), TimeoutError()):
+            answer = self.get(side_effect=error)
+            self.assertEqual((answer.status_code, answer.json()["details"], answer.json()["popup"]),
+                             (200, {"x": 1}, None))
+            self.assertTrue(answer.json()["popup_error"])
 
 
 class ErrorTests(SimpleTestCase):

@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import re
 import threading
@@ -5,6 +6,7 @@ from functools import wraps
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from drf_spectacular.utils import OpenApiExample, OpenApiTypes, extend_schema
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 from rest_framework import serializers
 from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import JSONParser
@@ -15,6 +17,8 @@ from .browser import BrowserError, manager
 
 # The website used when a request has no url. Change it here for another site.
 SITE = "https://videodownloader.site"
+# How long to try for the pop-up of a product, before answering without it.
+CLICK_SECONDS = 60
 # Where that website gets one product. Change it together with SITE.
 PRODUCT_BY = {
     "subjectId": "https://h5-api.aoneroom.com/wefeed-h5api-bff/detail?subjectId={id}",
@@ -91,11 +95,6 @@ class ProductSerializer(serializers.Serializer):
         required=False, min_value=0, help_text="Season. Optional. 0 for a film.")
     ep = serializers.IntegerField(
         required=False, min_value=0, help_text="Episode. Optional. 0 for a film.")
-
-    full = serializers.BooleanField(
-        required=False, default=False,
-        help_text="true: also the pop-up, file sizes and subtitles. Takes about 7 "
-                  "seconds, as Nexus then clicks through the real site.")
 
     def to_internal_value(self, data):
         if isinstance(data, dict):
@@ -206,8 +205,10 @@ async def find_product(data):
 
 @browser_api(
     ProductSerializer,
-    "Get one product by its subjectId, its detailPath, or both. Each item in products "
-    "shows them. For example: ?subjectId=2718124161808976184&se=2&ep=12&full=true",
+    "Get one product by its subjectId, its detailPath, or both, with its pop-up, file "
+    "sizes and subtitles. Each item in products shows them. Takes about 7 seconds, as "
+    "Nexus clicks through the real site. For example: "
+    "?subjectId=2718124161808976184&se=2&ep=12",
     method="GET")
 def browser_product(data):
     async def work():
@@ -215,10 +216,17 @@ def browser_product(data):
         # Without other people's posts.
         details = {k: v for k, v in product["details"].items() if k != "postList"}
         answer = {**product, **({"selected": selected} if selected else {}), "details": details}
-        if data["full"]:
-            se = data.get("se")
-            answer |= await manager.open_product(
-                with_search(SITE, product["name"]), product, se, data.get("ep", 1) if se else None)
+        se = data.get("se")
+        url = with_search(SITE, product_list.search_words(product["name"]))
+        try:
+            async with asyncio.timeout(CLICK_SECONDS):
+                answer |= await manager.open_product(
+                    url, product, se, data.get("ep", 1) if se else None)
+        except (BrowserError, PlaywrightTimeout, TimeoutError) as e:
+            # The details are still good without the pop-up.
+            answer |= {"popup": None, "network_count": 0, "network": [], "popup_error":
+                       str(e) if isinstance(e, BrowserError) else
+                       "The site took too long to open the pop-up. Try again."}
         return answer
 
     result, login = manager.run(manager.with_login(SITE, work))

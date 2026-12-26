@@ -904,14 +904,28 @@ class BrowserManager:
 
     async def click_product(self, visit, product):
         """Names are not unique, so check the id of what opened, and else try the next."""
-        for place in range(5):
-            page = await visit.close_notice(await visit.read())
-            cards = product_list.cards_named(page, product["name"])
+        def opened():
+            return [c for c in visit.calls() if product_list.one_product(c["response"])]
+
+        place, again = 0, False
+        for _ in range(6):
+            # On a slow moment the cards come a little after the page.
+            for _ in range(20):
+                page = await visit.close_notice(await visit.read())
+                cards = product_list.cards_of(page, product["name"])
+                if cards:
+                    break
+                await asyncio.sleep(0.25)
             if place >= len(cards):
                 break
             await visit.click(cards[place]["id"])
-            if any(self.is_about(c, product["id"]) for c in visit.calls()):
+            if not opened():
+                await visit.settle(quiet=2, limit=5, until=opened)
+            if any(self.is_about(c, product["id"]) for c in opened()):
                 return
+            # No answer at all: the site was slow, so try the same card once more.
+            again = not opened() and not again
+            place += not again
             await visit.page.goto(visit.url, wait_until="domcontentloaded", timeout=30000)
             await visit.settle()
         raise BrowserError("The site's search does not show this product, so it cannot be "

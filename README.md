@@ -23,12 +23,13 @@ One product is a `GET`, with the fields in the address:
 
 ```
 /api/nexus/product/?subjectId=2718124161808976184
-/api/nexus/product/?subjectId=2718124161808976184&se=2&ep=12&full=true
+/api/nexus/product/?subjectId=2718124161808976184&se=2&ep=12
 ```
 
-Send `subjectId`, `detailPath` or both, from `products`. `se`, `ep` and `full` are
-optional. `full=true` also gives the pop-up, file sizes and subtitles, and takes
-about 7 seconds, because Nexus then clicks through the real site.
+Send `subjectId`, `detailPath` or both, from `products`. `se` and `ep` are optional.
+The answer has the details, the pop-up, file sizes and subtitles. It takes about 7
+seconds, because Nexus clicks through the real site. If the pop-up cannot be opened,
+the details still come, and `popup_error` says why.
 
 Every error is JSON: `{"success": false, "error": "what went wrong"}`.
 
