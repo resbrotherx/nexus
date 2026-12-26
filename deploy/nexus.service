@@ -1,0 +1,32 @@
+[Unit]
+Description=Nexus by Resbrotherx API (gunicorn on /run/nexus/nexus.sock)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nexus
+Group=nexus
+WorkingDirectory=/srv/nexus/app
+EnvironmentFile=/srv/nexus/.env
+RuntimeDirectory=nexus
+# One worker on purpose: it owns the one hidden browser.
+ExecStart=/srv/nexus/venv/bin/gunicorn config.wsgi:application --bind unix:/run/nexus/nexus.sock --workers 1 --threads 8 --timeout 130 --access-logfile - --error-logfile -
+Restart=always
+RestartSec=3
+
+# The browser opens other people's pages, so keep it away from the rest of the server.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+InaccessiblePaths=-/root -/srv/adore -/srv/resbrotherx -/srv/apsuni-demos -/srv/apsuni-downloads
+Environment=HOME=/tmp
+MemoryMax=1500M
+TasksMax=600
+# No local services (databases, other apps) and no private networks; only the DNS resolver.
+IPAddressAllow=127.0.0.53
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7 77.216.183.249
+
+[Install]
+WantedBy=multi-user.target

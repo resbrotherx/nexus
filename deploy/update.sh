@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run on the server as root: gets the newest code from GitHub and restarts Nexus.
+set -e
+cd /srv/nexus/app
+git pull --ff-only origin main
+/srv/nexus/venv/bin/pip install -q -r requirements.txt
+PLAYWRIGHT_BROWSERS_PATH=/srv/nexus/browsers /srv/nexus/venv/bin/playwright install --only-shell chromium
+systemctl restart nexus
+systemctl --no-pager --lines=0 status nexus

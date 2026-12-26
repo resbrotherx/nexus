@@ -1,0 +1,5 @@
+Django==6.1.4
+djangorestframework==3.18.3
+drf-spectacular==0.30.0
+playwright==1.66.1
+gunicorn==27.0.1

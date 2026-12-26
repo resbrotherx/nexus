@@ -1,0 +1,13 @@
+# Private: saved logins, database, keys
+browser_data/
+db.sqlite3
+.env
+*.pem
+*.key
+
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/

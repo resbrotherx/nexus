@@ -1,0 +1,181 @@
+import asyncio
+
+from django.test import SimpleTestCase, override_settings
+
+from . import logins, product_list
+from .browser import (
+    SIGN_IN, Memory, Visit, downloads_blocked, hide_file_links, hide_login_secrets, is_download_button, same_site, url_allowed,
+)
+from .browser_views import with_search
+
+
+class BrowserRuleTests(SimpleTestCase):
+    def test_private_addresses_are_refused(self):
+        for url in ("http://127.0.0.1:22/", "http://192.168.1.1/", "http://169.254.169.254/",
+                    "http://[::1]/", "file:///etc/passwd", "nonsense"):
+            self.assertFalse(asyncio.run(url_allowed(url)), url)
+        self.assertTrue(asyncio.run(url_allowed("http://127.0.0.1:8020/")))
+
+    def test_download_buttons_blocked_only_on_listed_sites(self):
+        self.assertTrue(downloads_blocked("https://videodownloader.site/?q=x"))
+        self.assertTrue(downloads_blocked("http://127.0.0.1:8020/"))
+        self.assertFalse(downloads_blocked("https://xn--ador-yva.com/"))
+        for text in ("Download", "From S1-S4 Drama Download", "720P"):
+            self.assertTrue(is_download_button(text), text)
+        for text in ("Downloaders", "Download App", "Search", "Season 1", "Episode 1"):
+            self.assertFalse(is_download_button(text), text)
+
+    def test_card_button_opens_popup_but_file_buttons_stay_blocked(self):
+        self.assertFalse(is_download_button("From S1-S4 Drama Download", popup_open=False))
+        self.assertTrue(is_download_button("720P MP4", popup_open=False))
+        self.assertTrue(is_download_button("Download", popup_open=True))
+
+    def test_file_links_are_hidden(self):
+        self.assertEqual(
+            hide_file_links({"a": ["https://x.com/f.mp4?sign=1", "https://x.com/f.jpg"], "n": 1}),
+            {"a": ["[file link hidden]", "https://x.com/f.jpg"], "n": 1},
+        )
+
+    def test_file_answers_keep_sizes_but_no_links_or_keys(self):
+        answer = {"resolution": 720, "size": "5", "url": "https://x.com/a?k=1", "signCookie": "z"}
+        self.assertEqual(hide_file_links(answer, every_link=True), {
+            "resolution": 720, "size": "5",
+            "url": "[file link hidden]", "signCookie": "[file link hidden]",
+        })
+
+    def test_token_belongs_to_one_site(self):
+        self.assertTrue(same_site("https://a.com/api", "https://a.com/shop"))
+        for url in ("https://b.com/", "http://a.com/", "https://a.com:8443/", "https://a.com.b.com/"):
+            self.assertFalse(same_site(url, "https://a.com/shop"), url)
+
+    def test_run_refuses_bad_data(self):
+        for data in ({"url": "https://x.com", "clicks": [True]},
+                     {"url": "https://x.com", "clicks": [""]},
+                     {"url": "https://x.com", "clicks": [{"typo": "x"}]},
+                     {"url": "https://x.com", "bearer_token": "two words"}):
+            response = self.client.post(
+                "/api/nexus/run/", data, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 400, data)
+
+
+class ProductListTests(SimpleTestCase):
+    def call(self, items, **extra):
+        return {"step": 1, "url": "https://a.com/api/products?page=1",
+                "response": {"items": items, "total": 30, "hasMore": True}, **extra}
+
+    def item(self, number):
+        return {"id": f"p{number}", "name": f"Shirt {number}", "image": "/a.jpg", "note": None}
+
+    def test_products_are_picked_and_banners_are_not(self):
+        banners = {"step": 1, "url": "https://a.com/api/config", "response": {
+            "slides": [{"id": n, "title": "Sale", "image": "/b.jpg"} for n in range(9)]}}
+        call = self.call([self.item(1)])
+        self.assertIs(product_list.pick_call([banners, call]), call)
+        self.assertIsNone(product_list.pick_call([banners]))
+
+    def test_tidy_gives_link_also_for_other_pages(self):
+        page = {"url": "https://a.com/shop", "elements": [
+            {"type": "link", "text": "Shirt 1", "href": "https://a.com/product/p1"}]}
+        links = []
+        shirt = product_list.tidy([self.item(1)], page, page["url"], [], links)[0]
+        self.assertEqual(shirt["image"], "https://a.com/a.jpg")
+        self.assertEqual(shirt["details"], {"id": "p1", "image": "/a.jpg"})
+        other = product_list.tidy([self.item(2)], page, page["url"], [], links)[0]
+        self.assertEqual(other["open_details"],
+                         {"url": "https://a.com/product/p2", "filter": "p2"})
+
+    def test_next_page_request(self):
+        self.assertEqual(
+            product_list.for_page("https://a.com/x?page=1&q=b", None, 2),
+            ("https://a.com/x?page=2&q=b", None))
+        self.assertEqual(
+            product_list.for_page("https://a.com/x", {"page": "1"}, 2),
+            ("https://a.com/x", {"page": "2"}))
+
+    def test_total_is_found_in_nested_answers(self):
+        answer = {"data": {"pager": {"totalCount": 193, "hasMore": True}}}
+        self.assertEqual(product_list.paging_value(answer, product_list.TOTAL_KEYS), 193)
+
+    def test_empty_product_list_is_recognised(self):
+        self.assertTrue(product_list.shows_no_products([self.call([])]))
+        self.assertFalse(product_list.shows_no_products([self.call([self.item(1)])]))
+
+
+class SearchTests(SimpleTestCase):
+    def test_search_words_go_into_the_url(self):
+        self.assertEqual(with_search("https://a.com", "the hope"), "https://a.com/?q=the+hope")
+        self.assertEqual(with_search("https://a.com/shop?x=1&q=old", "new"),
+                         "https://a.com/shop?x=1&q=new")
+        self.assertEqual(with_search("https://a.com/?q=old", " "), "https://a.com/?q=old")
+
+
+class FindTests(SimpleTestCase):
+    def test_whole_text_wins_over_part(self):
+        page = {"elements": [{"id": 1, "text": "Women"}, {"id": 2, "text": "Men"}]}
+        self.assertEqual(Visit.find(page, "men")["id"], 2)
+        self.assertEqual(Visit.find(page, "wom")["id"], 1)
+        self.assertIsNone(Visit.find(page, "Kids"))
+
+    def test_memory_forgets(self):
+        memory = Memory(seconds=60, limit=1)
+        memory.set("a", 1)
+        memory.set("b", 2)
+        self.assertEqual((memory.get("a"), memory.get("b")), (None, 2))
+        memory.seconds = -1
+        self.assertIsNone(memory.get("b"))
+
+
+class RouteTests(SimpleTestCase):
+    def test_only_browser_apis_are_left(self):
+        for path in ("products", "run", "open", "login"):
+            self.assertEqual(self.client.get(f"/api/nexus/{path}/").status_code, 405)
+        for path in ("ping/", "echo/", "search/", "practice/", "browser/run/"):
+            self.assertEqual(self.client.get(f"/api/{path}").status_code, 404)
+
+
+class LoginTests(SimpleTestCase):
+    def test_secrets_are_hidden_but_data_is_not(self):
+        answer = {"accessToken": "abc", "user": {"name": "Ada", "refresh_token": "x"},
+                  "nextPageToken": "2", "tokens": 5}
+        self.assertEqual(hide_login_secrets(answer), {
+            "accessToken": "[login secret hidden]",
+            "user": {"name": "Ada", "refresh_token": "[login secret hidden]"},
+            "nextPageToken": "2", "tokens": 5})
+
+    def test_google_login_is_not_copied(self):
+        state = {"cookies": [{"domain": ".google.com"}, {"domain": "accounts.google.co.uk"},
+                             {"domain": "shop.com"}, {"domain": "notgoogle.com"}],
+                 "origins": [{"origin": "https://accounts.google.com"},
+                             {"origin": "https://shop.com"}]}
+        kept = logins.only_website(state)
+        self.assertEqual([c["domain"] for c in kept["cookies"]], ["shop.com", "notgoogle.com"])
+        self.assertEqual(kept["origins"], [{"origin": "https://shop.com"}])
+
+    def test_each_site_has_its_own_folder(self):
+        self.assertNotEqual(logins.site_folder("https://a.com"), logins.site_folder("https://b.com"))
+        for url in ("https://../x", "https://a.com/../../x"):
+            self.assertEqual(logins.site_folder(url).parent, logins.FOLDER)
+
+    def test_sign_in_buttons_are_recognised(self):
+        for text in ("Log in with Google", "Sign in", "LOGIN"):
+            self.assertTrue(SIGN_IN.search(text), text)
+        for text in ("Account", "Sign up", "Blogging", "Design inside"):
+            self.assertFalse(SIGN_IN.search(text), text)
+
+
+class AccessKeyTests(SimpleTestCase):
+    def send(self, **headers):
+        return self.client.post("/api/nexus/run/", {"clicks": [True]},
+                                content_type="application/json", headers=headers).status_code
+
+    @override_settings(NEXUS_API_KEY="right", NEXUS_LOCAL=False)
+    def test_key_is_needed_on_a_server(self):
+        self.assertEqual(self.send(), 403)
+        self.assertEqual(self.send(**{"X-API-Key": "wrong"}), 403)
+        self.assertEqual(self.send(**{"X-API-Key": "right"}), 400)  # Let in; the data is bad.
+        self.assertEqual(self.client.get("/api/docs/").status_code, 200)
+
+    @override_settings(NEXUS_API_KEY="", NEXUS_LOCAL=False)
+    def test_server_without_key_refuses_everyone(self):
+        self.assertEqual(self.send(), 403)
