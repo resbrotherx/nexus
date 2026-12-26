@@ -1,6 +1,5 @@
-# Private: saved logins, database, keys
+# Private: saved logins and keys
 browser_data/
-db.sqlite3
 .env
 *.pem
 *.key

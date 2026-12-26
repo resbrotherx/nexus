@@ -10,19 +10,25 @@ Live: https://nexus.resbrotherx.com/api/docs/
 
 ## APIs
 
-All are `POST` with a JSON body.
+These are `POST` with a JSON body.
 
 | Address | What it does | Example body |
 | --- | --- | --- |
 | `/api/nexus/open/` | Text of a page, and everything that can be clicked | `{"url": "https://example.com"}` |
 | `/api/nexus/run/` | Clicks and types, then returns the network answers and the pop-up | `{"url": "https://example.com", "clicks": ["More"], "filter": "api"}` |
 | `/api/nexus/products/` | Only the products of a page, with paging | `{"url": "https://example.com", "search": "shirt", "page": 1}` |
-| `/api/nexus/product/` | Details of one product, fast. Send its `subjectId`, `detailPath` or both, from `products` | `{"subjectId": "2718124161808976184", "detailPath": "solo-leveling-english-mn2tT8k2Ne3"}` |
-| `/api/nexus/product-page/` | Finds and clicks that product, picks the episode, and returns what `run` returns | `{"subjectId": "2718124161808976184", "se": 2, "ep": 12}` |
 | `/api/nexus/login/` | Saves your own login of a site on your own computer, and `send` copies it to your server | `{"action": "start", "url": "https://example.com"}` |
 
-`product` and `product-page` also work with `GET`:
-`/api/nexus/product/?subjectId=2718124161808976184&se=2&ep=12`
+One product is a `GET`, with the fields in the address:
+
+```
+/api/nexus/product/?subjectId=2718124161808976184
+/api/nexus/product/?subjectId=2718124161808976184&se=2&ep=12&full=true
+```
+
+Send `subjectId`, `detailPath` or both, from `products`. `se`, `ep` and `full` are
+optional. `full=true` also gives the pop-up, file sizes and subtitles, and takes
+about 7 seconds, because Nexus then clicks through the real site.
 
 Every error is JSON: `{"success": false, "error": "what went wrong"}`.
 

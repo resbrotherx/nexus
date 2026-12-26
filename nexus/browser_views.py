@@ -92,14 +92,10 @@ class ProductSerializer(serializers.Serializer):
     ep = serializers.IntegerField(
         required=False, min_value=0, help_text="Episode. Optional. 0 for a film.")
 
-    def get_fields(self):
-        fields = super().get_fields()
-        for codec in ("h264", "hevc"):
-            fields[f"supportCodecs[{codec}]"] = serializers.IntegerField(
-                required=False, min_value=0, max_value=1,
-                help_text="Accepted, but changes nothing: it is about film files, "
-                          "which are not part of the answer.")
-        return fields
+    full = serializers.BooleanField(
+        required=False, default=False,
+        help_text="true: also the pop-up, file sizes and subtitles. Takes about 7 "
+                  "seconds, as Nexus then clicks through the real site.")
 
     def to_internal_value(self, data):
         if isinstance(data, dict):
@@ -147,15 +143,15 @@ def with_search(url, words):
     return urlunsplit(parts._replace(path=parts.path or "/", query=urlencode(query)))
 
 
-def browser_api(serializer_class, description, examples, query=False):
+def browser_api(serializer_class, description, examples=None, method="POST"):
     """A JSON API that checks its data and answers every error as JSON.
 
-    With query, it can also be called with GET and the fields in the address.
+    With GET, the fields are in the address. With POST, they are a JSON body.
     """
     def decorate(view):
         @wraps(view)
         def wrapper(request):
-            data = request.query_params.dict() if request.method == "GET" else request.data
+            data = request.query_params.dict() if method == "GET" else request.data
             serializer = serializer_class(data=data)
             serializer.is_valid(raise_exception=True)
             try:
@@ -163,19 +159,13 @@ def browser_api(serializer_class, description, examples, query=False):
             except BrowserError as e:
                 return Response({"success": False, "error": str(e)}, status=e.status)
 
-        methods = ["GET", "POST"] if query else ["POST"]
-        api = api_view(methods)(parser_classes([JSONParser])(wrapper))
-        if query:
-            api = extend_schema(
-                methods=["GET"], parameters=[serializer_class], responses=OpenApiTypes.OBJECT,
-                description=description)(api)
+        fields = {"parameters": [serializer_class]} if method == "GET" else {
+            "request": {"application/json": serializer_class},
+            "examples": [OpenApiExample(name, value=value, request_only=True)
+                         for name, value in (examples or {}).items()]}
         return extend_schema(
-            methods=["POST"],
-            request={"application/json": serializer_class}, responses=OpenApiTypes.OBJECT,
-            description=description,
-            examples=[OpenApiExample(name, value=value, request_only=True)
-                      for name, value in examples.items()],
-        )(api)
+            responses=OpenApiTypes.OBJECT, description=description, **fields,
+        )(api_view([method])(parser_classes([JSONParser])(wrapper)))
     return decorate
 
 
@@ -214,43 +204,22 @@ async def find_product(data):
     return product, selected
 
 
-ONE_PRODUCT = {
-    "Id and path": {"subjectId": "2718124161808976184",
-                    "detailPath": "solo-leveling-english-mn2tT8k2Ne3"},
-    "Path only": {"detailPath": "solo-leveling-english-mn2tT8k2Ne3"},
-    "One episode": {"subjectId": "2718124161808976184",
-                    "detailPath": "solo-leveling-english-mn2tT8k2Ne3", "se": 2, "ep": 12},
-}
-
-
 @browser_api(
     ProductSerializer,
-    "Get the details of one product, fast. Send its subjectId, its detailPath, or "
-    "both. Each item in products shows them.", ONE_PRODUCT, query=True)
+    "Get one product by its subjectId, its detailPath, or both. Each item in products "
+    "shows them. For example: ?subjectId=2718124161808976184&se=2&ep=12&full=true",
+    method="GET")
 def browser_product(data):
     async def work():
         product, selected = await find_product(data)
         # Without other people's posts.
         details = {k: v for k, v in product["details"].items() if k != "postList"}
-        return {**product, **({"selected": selected} if selected else {}), "details": details}
-
-    result, login = manager.run(manager.with_login(SITE, work))
-    return {**login, **result}
-
-
-@browser_api(
-    ProductSerializer,
-    "Like product, but slower and with more: this searches for the product, clicks "
-    "exactly that one, chooses the season and episode, and returns the pop-up and "
-    "network answers, like run.", ONE_PRODUCT, query=True)
-def browser_product_page(data):
-    async def work():
-        product, _ = await find_product(data)
-        se = data.get("se")
-        ep = data.get("ep", 1) if se else None
-        page = await manager.open_product(with_search(SITE, product["name"]), product, se, ep)
-        shown = {k: v for k, v in product.items() if k != "details"}
-        return {**shown, "se": se, "ep": ep, **page}
+        answer = {**product, **({"selected": selected} if selected else {}), "details": details}
+        if data["full"]:
+            se = data.get("se")
+            answer |= await manager.open_product(
+                with_search(SITE, product["name"]), product, se, data.get("ep", 1) if se else None)
+        return answer
 
     result, login = manager.run(manager.with_login(SITE, work))
     return {**login, **result}

@@ -105,11 +105,10 @@ class ProductListTests(SimpleTestCase):
             {"id": 4, "type": "clickable", "text": "Other"}]}
         self.assertEqual([c["id"] for c in product_list.cards_named(page, "Hope")], [2, 1])
 
-    def test_product_page_refuses_bad_data(self):
-        for bad in ({}, {"subject_id": 27}, {"detail_path": ""}, {"detail_path": "a", "ep": 2},
-                    {"subject_id": "27", "se": -1}):
-            self.assertEqual(self.client.post("/api/nexus/product-page/", bad,
-                             content_type="application/json").status_code, 400, bad)
+    def test_product_refuses_bad_data(self):
+        for bad in ("", "subjectId=a/b", "subjectId=27&ep=2", "subjectId=27&se=-1",
+                    "subjectId=27&full=maybe"):
+            self.assertEqual(self.client.get(f"/api/nexus/product/?{bad}").status_code, 400, bad)
 
     def test_season_and_episode_are_picked(self):
         details = {"resource": {"seasons": [{"se": 2, "maxEp": 13, "resolutions": [
@@ -121,11 +120,6 @@ class ProductListTests(SimpleTestCase):
         self.assertIsNone(pick(details, 3))
         self.assertIsNone(pick(details, 2, 14))
         self.assertIsNone(pick({}, 1))
-
-    def test_product_id_must_be_text(self):
-        for bad in (2718124161808976184, "", "a/b", "x&y=1", None):
-            self.assertEqual(self.client.post("/api/nexus/product/", {"subject_id": bad},
-                             content_type="application/json").status_code, 400, bad)
 
     def test_next_page_request(self):
         self.assertEqual(
@@ -172,7 +166,7 @@ class RouteTests(SimpleTestCase):
     def test_only_browser_apis_are_left(self):
         for path in ("products", "run", "open", "login"):
             self.assertEqual(self.client.get(f"/api/nexus/{path}/").status_code, 405)
-        for path in ("ping/", "echo/", "search/", "practice/", "browser/run/"):
+        for path in ("ping/", "echo/", "search/", "practice/", "browser/run/", "nexus/product-page/"):
             self.assertEqual(self.client.get(f"/api/{path}").status_code, 404)
 
 
@@ -262,26 +256,29 @@ class ProductInputTests(SimpleTestCase):
         return serializer.validated_data
 
     def test_all_spellings_mean_the_same(self):
-        wanted = {"subjectId": "27", "detailPath": "a-b", "se": 2, "ep": 3}
+        wanted = {"subjectId": "27", "detailPath": "a-b", "se": 2, "ep": 3, "full": False}
         self.assertEqual(self.read(subjectId="27", detailPath="a-b", se="2", ep="3"), wanted)
         self.assertEqual(self.read(id="27", detail_path="a-b", season=2, episode=3), wanted)
 
     def test_film_has_season_zero(self):
         self.assertEqual(self.read(subjectId="27", se="0", ep="0", detailPath=""),
-                         {"subjectId": "27"})
+                         {"subjectId": "27", "full": False})
 
     def test_codecs_are_accepted(self):
         self.assertEqual(self.read(**{"subjectId": "27", "supportCodecs[h264]": "1"})["subjectId"], "27")
 
-    def test_get_and_post_reach_the_same_view(self):
+    def test_full_also_clicks_through_the_site(self):
         product = {"id": "27", "detail_path": "a", "name": "N", "image": None, "details": {"x": 1}}
         with mock.patch.object(manager, "with_login", lambda url, work: work()), \
                 mock.patch.object(manager, "run", lambda c: (asyncio.run(c), {})), \
-                mock.patch.object(manager, "product", mock.AsyncMock(return_value=product)):
-            for answer in (self.client.get("/api/nexus/product/?subjectId=27"),
-                           self.client.post("/api/nexus/product/", {"subjectId": "27"},
-                                            content_type="application/json")):
-                self.assertEqual((answer.status_code, answer.json()["name"]), (200, "N"))
+                mock.patch.object(manager, "product", mock.AsyncMock(return_value=product)), \
+                mock.patch.object(manager, "open_product",
+                                  mock.AsyncMock(return_value={"popup": "P"})) as clicked:
+            answer = self.client.get("/api/nexus/product/?subjectId=27").json()
+            self.assertEqual((answer["name"], "popup" in answer, clicked.await_count), ("N", False, 0))
+            answer = self.client.get("/api/nexus/product/?subjectId=27&full=true").json()
+            self.assertEqual((answer["details"], answer["popup"]), ({"x": 1}, "P"))
+        self.assertEqual(self.client.post("/api/nexus/product/").status_code, 405)
 
 
 class ErrorTests(SimpleTestCase):

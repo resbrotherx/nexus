@@ -1,6 +1,4 @@
 """URL configuration for Nexus."""
-from django.conf import settings
-from django.contrib import admin
 from django.urls import path, include
 from django.views.generic import RedirectView
 from drf_spectacular.views import (
@@ -21,6 +19,3 @@ urlpatterns = [
     # Open the root straight into Swagger.
     path("", RedirectView.as_view(url="/api/docs/", permanent=False)),
 ]
-
-if settings.NEXUS_LOCAL:
-    urlpatterns.append(path("admin/", admin.site.urls))
