@@ -17,7 +17,14 @@ All are `POST` with a JSON body.
 | `/api/nexus/open/` | Text of a page, and everything that can be clicked | `{"url": "https://example.com"}` |
 | `/api/nexus/run/` | Clicks and types, then returns the network answers and the pop-up | `{"url": "https://example.com", "clicks": ["More"], "filter": "api"}` |
 | `/api/nexus/products/` | Only the products of a page, with paging | `{"url": "https://example.com", "search": "shirt", "page": 1}` |
+| `/api/nexus/product/` | Details of one product, fast. Send its `subjectId`, `detailPath` or both, from `products` | `{"subjectId": "2718124161808976184", "detailPath": "solo-leveling-english-mn2tT8k2Ne3"}` |
+| `/api/nexus/product-page/` | Finds and clicks that product, picks the episode, and returns what `run` returns | `{"subjectId": "2718124161808976184", "se": 2, "ep": 12}` |
 | `/api/nexus/login/` | Saves your own login of a site on your own computer, and `send` copies it to your server | `{"action": "start", "url": "https://example.com"}` |
+
+`product` and `product-page` also work with `GET`:
+`/api/nexus/product/?subjectId=2718124161808976184&se=2&ep=12`
+
+Every error is JSON: `{"success": false, "error": "what went wrong"}`.
 
 On a server, every request needs the access key:
 

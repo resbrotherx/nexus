@@ -7,11 +7,13 @@ from unittest import mock
 
 from django.test import SimpleTestCase, override_settings
 
-from . import logins, product_list
+from playwright.async_api import Error as PlaywrightError
+
+from . import browser, logins, product_list
 from .browser import (
-    SIGN_IN, Memory, Visit, downloads_blocked, hide_file_links, hide_login_secrets, is_download_button, same_site, url_allowed,
+    SIGN_IN, BrowserManager, Memory, Visit, downloads_blocked, hide_file_links, hide_login_secrets, is_download_button, same_site, url_allowed,
 )
-from .browser_views import with_search
+from .browser_views import ProductSerializer, manager, with_search
 
 
 class BrowserRuleTests(SimpleTestCase):
@@ -89,6 +91,41 @@ class ProductListTests(SimpleTestCase):
         other = product_list.tidy([self.item(2)], page, page["url"], [], links)[0]
         self.assertEqual(other["open_details"],
                          {"url": "https://a.com/product/p2", "filter": "p2"})
+
+    def test_one_product_is_found_in_its_answer(self):
+        item = self.item(1)
+        self.assertIs(product_list.one_product({"data": {"subject": item, "stars": []}}), item)
+        self.assertIsNone(product_list.one_product({"data": {"subject": None}}))
+
+    def test_exact_card_comes_first(self):
+        page = {"elements": [
+            {"id": 1, "type": "clickable", "text": "MOVIE Hope: Again 2020-01-01"},
+            {"id": 2, "type": "clickable", "text": "MOVIE Hope 2019-01-01 Drama"},
+            {"id": 3, "type": "button", "text": "Request Hope"},
+            {"id": 4, "type": "clickable", "text": "Other"}]}
+        self.assertEqual([c["id"] for c in product_list.cards_named(page, "Hope")], [2, 1])
+
+    def test_product_page_refuses_bad_data(self):
+        for bad in ({}, {"subject_id": 27}, {"detail_path": ""}, {"detail_path": "a", "ep": 2},
+                    {"subject_id": "27", "se": -1}):
+            self.assertEqual(self.client.post("/api/nexus/product-page/", bad,
+                             content_type="application/json").status_code, 400, bad)
+
+    def test_season_and_episode_are_picked(self):
+        details = {"resource": {"seasons": [{"se": 2, "maxEp": 13, "resolutions": [
+            {"resolution": 480, "epNum": 13}, {"resolution": 720, "epNum": 10}]}]}}
+        pick = product_list.pick_episode
+        self.assertEqual(pick(details, 2)["season_qualities"], [480, 720])
+        self.assertEqual(pick(details, 2, 12),
+                         {"season": 2, "episodes": 13, "episode": 12, "season_qualities": [480, 720]})
+        self.assertIsNone(pick(details, 3))
+        self.assertIsNone(pick(details, 2, 14))
+        self.assertIsNone(pick({}, 1))
+
+    def test_product_id_must_be_text(self):
+        for bad in (2718124161808976184, "", "a/b", "x&y=1", None):
+            self.assertEqual(self.client.post("/api/nexus/product/", {"subject_id": bad},
+                             content_type="application/json").status_code, 400, bad)
 
     def test_next_page_request(self):
         self.assertEqual(
@@ -216,3 +253,68 @@ class AccessKeyTests(SimpleTestCase):
     @override_settings(NEXUS_API_KEY="", NEXUS_LOCAL=False)
     def test_server_without_key_refuses_everyone(self):
         self.assertEqual(self.send(), 403)
+
+
+class ProductInputTests(SimpleTestCase):
+    def read(self, **data):
+        serializer = ProductSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        return serializer.validated_data
+
+    def test_all_spellings_mean_the_same(self):
+        wanted = {"subjectId": "27", "detailPath": "a-b", "se": 2, "ep": 3}
+        self.assertEqual(self.read(subjectId="27", detailPath="a-b", se="2", ep="3"), wanted)
+        self.assertEqual(self.read(id="27", detail_path="a-b", season=2, episode=3), wanted)
+
+    def test_film_has_season_zero(self):
+        self.assertEqual(self.read(subjectId="27", se="0", ep="0", detailPath=""),
+                         {"subjectId": "27"})
+
+    def test_codecs_are_accepted(self):
+        self.assertEqual(self.read(**{"subjectId": "27", "supportCodecs[h264]": "1"})["subjectId"], "27")
+
+    def test_get_and_post_reach_the_same_view(self):
+        product = {"id": "27", "detail_path": "a", "name": "N", "image": None, "details": {"x": 1}}
+        with mock.patch.object(manager, "with_login", lambda url, work: work()), \
+                mock.patch.object(manager, "run", lambda c: (asyncio.run(c), {})), \
+                mock.patch.object(manager, "product", mock.AsyncMock(return_value=product)):
+            for answer in (self.client.get("/api/nexus/product/?subjectId=27"),
+                           self.client.post("/api/nexus/product/", {"subjectId": "27"},
+                                            content_type="application/json")):
+                self.assertEqual((answer.status_code, answer.json()["name"]), (200, "N"))
+
+
+class ErrorTests(SimpleTestCase):
+    def check(self, answer, status):
+        self.assertEqual(answer.status_code, status)
+        self.assertIs(answer.json()["success"], False)
+        self.assertTrue(answer.json()["error"])
+
+    def test_every_error_is_json(self):
+        self.check(self.client.get("/api/nexus/product/"), 400)
+        self.check(self.client.get("/api/nexus/nothing/"), 404)
+        self.check(self.client.get("/api/nexus/run/"), 405)
+        self.check(self.client.post("/api/nexus/run/", "{bad", content_type="application/json"), 400)
+
+    def test_unexpected_error_does_not_crash(self):
+        def broken(coroutine):
+            coroutine.close()
+            raise RuntimeError("secret detail")
+        with mock.patch.object(manager, "run", broken), self.assertLogs("nexus", "ERROR"):
+            answer = self.client.get("/api/nexus/product/?subjectId=27")
+        self.check(answer, 500)
+        self.assertNotIn("secret", answer.content.decode())
+
+    def test_slow_site_is_given_up(self):
+        with mock.patch.object(browser, "MAX_SECONDS", 0.05), \
+                self.assertRaises(browser.BrowserError) as caught:
+            BrowserManager().run(asyncio.sleep(5))
+        self.assertEqual(caught.exception.status, 504)
+
+    def test_work_is_repeated_once_when_the_browser_stops(self):
+        work = mock.AsyncMock(side_effect=[PlaywrightError("Browser has been closed"), "ok"])
+        self.assertEqual(asyncio.run(BrowserManager.steady(work)), "ok")
+        work = mock.AsyncMock(side_effect=PlaywrightError("something else"))
+        with self.assertRaises(PlaywrightError):
+            asyncio.run(BrowserManager.steady(work))
+        self.assertEqual(work.await_count, 1)

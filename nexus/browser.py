@@ -12,7 +12,7 @@ import json
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from django.conf import settings
 from playwright.async_api import Error as PlaywrightError
@@ -23,9 +23,14 @@ from . import logins, product_list
 
 MAX_PAGES = 5
 MAX_BODY_BYTES = 1_000_000
+MAX_SECONDS = 90  # For a whole request. Cloudflare gives up after 100.
+BROWSER_GONE = re.compile(r"closed|crashed|disconnected|ERR_(NETWORK_CHANGED|CONNECTION_RESET)", re.I)
 
 # Speed: what is remembered, and for how long (seconds).
 ANSWER_SECONDS = 60  # The same open or run request again.
+PRODUCT_SECONDS = 10 * 60  # The details of one product.
+SENDER_SECONDS = 6 * 60 * 60  # How a site is asked directly.
+REFRESH_SECONDS = 15 * 60  # After this, that is renewed in the background.
 RECIPE_SECONDS = 15 * 60  # Where a site keeps its product list.
 FILE_SECONDS = 60 * 60  # Scripts and styles of the sites.
 DNS_SECONDS = 60
@@ -43,7 +48,7 @@ LOCAL_SITES = {("127.0.0.1", 8020), ("localhost", 8020)} if settings.NEXUS_LOCAL
 
 # Sites that hand out films without a sign of permission: pages can be read and
 # clicked, but not the buttons that lead to the files.
-NO_DOWNLOAD_HOSTS = {"", ""} # this one here 
+NO_DOWNLOAD_HOSTS = {"videodownloader.site", "www.videodownloader.site"}
 NO_DOWNLOAD_LOCAL = {("127.0.0.1", 8020), ("localhost", 8020)}
 DOWNLOAD_BUTTON = re.compile(r"(^|\s)download$|\b\d{3,4}p\b", re.I)
 # On a result card, "Download" only opens the pop-up, so it is fine to click
@@ -518,6 +523,9 @@ class BrowserManager:
         self.login_lock = None
         self.answers = Memory(ANSWER_SECONDS, limit=50)
         self.recipes = Memory(RECIPE_SECONDS, limit=50)
+        self.details = Memory(PRODUCT_SECONDS, limit=300)
+        self.senders = Memory(SENDER_SECONDS, limit=20)
+        self.sender_lock = self.renewal = None
         self.files = Memory(FILE_SECONDS, limit=500)
 
     def run(self, coroutine):
@@ -525,13 +533,17 @@ class BrowserManager:
             if self.loop is None:
                 self.loop = asyncio.new_event_loop()
                 threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        work = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
         try:
-            return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(120)
+            return work.result(MAX_SECONDS)
+        except (TimeoutError, PlaywrightTimeout) as e:
+            work.cancel()  # Also closes its page.
+            raise BrowserError("The site took too long to answer. Try again.", 504) from e
         except PlaywrightError as e:
             raise BrowserError(str(e).split("\nCall log")[0], 502) from e
 
     def forget_answers(self):
-        for memory in (self.answers, self.recipes):
+        for memory in (self.answers, self.recipes, self.details, self.senders):
             memory.values.clear()
 
     @staticmethod
@@ -543,10 +555,26 @@ class BrowserManager:
         self.launch_lock = self.launch_lock or asyncio.Lock()
         self.free = self.free or asyncio.Semaphore(MAX_PAGES)
         async with self.launch_lock:
-            if self.playwright is None:
-                self.playwright = await async_playwright().start()
-            if self.browser is None or not self.browser.is_connected():
+            if self.browser is not None and self.browser.is_connected():
+                return
+            try:
+                self.playwright = self.playwright or await async_playwright().start()
                 self.browser = await self.playwright.chromium.launch(headless=True)
+            except Exception:  # Its helper program may have stopped, so start that again.
+                self.playwright = await async_playwright().start()
+                self.browser = await self.playwright.chromium.launch(headless=True)
+
+    @staticmethod
+    async def steady(work):
+        """Do the work, and once more if the browser stopped halfway."""
+        try:
+            return await work()
+        except PlaywrightTimeout:
+            raise
+        except PlaywrightError as e:
+            if not BROWSER_GONE.search(str(e)):
+                raise
+            return await work()
 
     async def check(self, url, token):
         if not await url_allowed(url):
@@ -700,7 +728,7 @@ class BrowserManager:
                 if logins.window_process(url) and logins.window_age(url) > LOGIN_WINDOW_SECONDS:
                     # The request is sent again after signing in, so save the login.
                     await self.finish_login(url)
-        result = await work()
+        result = await self.steady(work)
         if not (logins.saved_file(url).exists() and logins.was_signed_in(url)):
             return result, {}
         good = {"signed_in": True, "login_expires": logins.expires(url)}
@@ -721,7 +749,7 @@ class BrowserManager:
                               "Sign in, in the window that opened.")
                 self.signed_in[site_of(url)] = False
                 return result, SIGNED_OUT
-        return await work(), good
+        return await self.steady(work), good
 
     async def forget_login(self, url):
         if not await asyncio.to_thread(logins.close_window, url):
@@ -788,6 +816,137 @@ class BrowserManager:
                 items, recipe["page"], url, clicks, list(recipe["links"])),
         }
 
+    async def product(self, url, address, value):
+        """One product, asked for directly, the way the site's own page asks."""
+        key = self.key("product", address, value)
+        found = self.details.get(key)
+        if found:
+            return found
+        call = {"url": address.format(id=quote(value, safe="")), "method": "GET", "sent": None}
+        sender = await self.sender(url, address)
+        try:
+            answer = await self.ask({**sender, "call": call}, 1, url, "")
+        except (BrowserError, PlaywrightError) as e:
+            missing = getattr(e, "status", 502) == 404
+            if missing and time.monotonic() - sender["learned"] < REFRESH_SECONDS:
+                raise BrowserError(f"There is no product {value}.", 404) from e
+            # The remembered headers may be too old, so learn them again.
+            sender = await self.sender(url, address, renew=True)
+            try:
+                answer = await self.ask({**sender, "call": call}, 1, url, "")
+            except BrowserError as again:
+                if again.status == 404:
+                    raise BrowserError(f"There is no product {value}.", 404) from again
+                raise
+        item = product_list.one_product(answer)
+        if item is None:
+            raise BrowserError("The site's answer holds no product.", 502)
+        found = {
+            "id": product_list.id_of(item), "detail_path": item.get("detailPath"),
+            "name": product_list.first(item, product_list.NAME_KEYS),
+            "image": product_list.image_of(item), "details": answer.get("data", answer)}
+        self.details.set(key, found)
+        return found
+
+    async def sender(self, url, address, renew=False):
+        """The headers for asking the site directly.
+
+        Learning them takes seconds, so they are kept for hours. When they get
+        older they are renewed in the background, while requests go on.
+        """
+        self.sender_lock = self.sender_lock or asyncio.Lock()
+        key = self.key("sender", url, site_of(address))
+        saved = self.senders.get(key)
+        age = time.monotonic() - saved["learned"] if saved else None
+        if saved and not renew:
+            if age > REFRESH_SECONDS and (self.renewal is None or self.renewal.done()):
+                self.renewal = asyncio.ensure_future(self.renew_quietly(url, address))
+            return saved
+        async with self.sender_lock:
+            newer = self.senders.get(key)  # Another request may just have done it.
+            if newer and newer is not saved:
+                return newer
+            fresh = {**await self.learn_headers(url, address), "learned": time.monotonic()}
+            self.senders.set(key, fresh)
+            return fresh
+
+    async def renew_quietly(self, url, address):
+        with contextlib.suppress(BrowserError, PlaywrightError):
+            await self.sender(url, address, renew=True)
+
+    async def open_product(self, url, product, se=None, ep=None):
+        """Open the page, click the product with this id, and choose its episode."""
+        key = self.key("open_product", url, product["id"], se, ep)
+        answer = self.answers.get(key)
+        if answer:
+            return answer
+        async with self.visit(url, "") as visit:
+            await self.click_product(visit, product)
+            if se is not None:
+                await self.choose_episode(visit, se, ep)
+            page = await visit.read()
+            # Of every kind of request about this product, the newest answer.
+            newest = {}
+            for call in visit.network:
+                if product["id"] in call["url"] or self.is_about(call, product["id"]):
+                    newest[urlsplit(call["url"]).path] = call
+            calls = [{k: v for k, v in c.items() if k != "sent"} for c in newest.values()]
+        answer = {"url": page["url"], "network_count": len(calls), "network": calls,
+                  "popup": page["popup"]}
+        self.answers.set(key, answer)
+        return answer
+
+    @staticmethod
+    def is_about(call, product_id):
+        item = product_list.one_product(call["response"])
+        return item is not None and product_list.id_of(item) == product_id
+
+    async def click_product(self, visit, product):
+        """Names are not unique, so check the id of what opened, and else try the next."""
+        for place in range(5):
+            page = await visit.close_notice(await visit.read())
+            cards = product_list.cards_named(page, product["name"])
+            if place >= len(cards):
+                break
+            await visit.click(cards[place]["id"])
+            if any(self.is_about(c, product["id"]) for c in visit.calls()):
+                return
+            await visit.page.goto(visit.url, wait_until="domcontentloaded", timeout=30000)
+            await visit.settle()
+        raise BrowserError("The site's search does not show this product, so it cannot be "
+                           "clicked. The product API can still show its details.", 404)
+
+    async def choose_episode(self, visit, se, ep):
+        page = await visit.read()
+        shown = next((e["text"] for e in page["elements"] if e.get("in_popup")
+                      and re.fullmatch(r"Season \d+", e["text"])), None)
+        if shown and shown != f"Season {se}":
+            await visit.do([shown, f"Season {se}"])
+        await visit.click(str(ep))
+        wanted = {("se", str(se)), ("ep", str(ep))}
+        last = next((q for q in (set(parse_qsl(urlsplit(c["url"]).query))
+                                 for c in reversed(visit.network))
+                     if {"se", "ep"} <= {k for k, _ in q}), set())
+        if not wanted <= last:
+            raise BrowserError("The site did not open this episode. Try again.", 502)
+
+    async def learn_headers(self, url, address):
+        """What the site's own page sends along to the place at this address."""
+        def sent(visit):
+            return next((h for u, h in visit.sent_headers.items()
+                         if same_site(u, address) and "cookie" not in h), None)
+
+        async with self.visit(url, "") as visit:
+            await visit.settle(quiet=10, limit=10, until=lambda: sent(visit))
+            headers = sent(visit)
+            if headers is None:
+                raise BrowserError("The site did not load well enough. Try again.", 502)
+            return {
+                "headers": {k: v for k, v in headers.items()
+                            if k.lower() not in ("content-length", "content-type", "host")},
+                "cookies": await visit.page.context.storage_state(),
+            }
+
     async def learn(self, url, clicks, token):
         """Open the page once to see which request brings the products."""
         def found(visit):
@@ -836,7 +995,8 @@ class BrowserManager:
                 address, method=call["method"], headers=headers,
                 data=product_list.request_body(sent), max_redirects=0, timeout=20000)
             if not answer.ok:
-                raise BrowserError(f"The site answered {answer.status} for page {number}.", 502)
+                raise BrowserError(f"The site answered {answer.status} for page {number}.",
+                                   404 if answer.status == 404 else 502)
             data = hide_login_secrets(parse_body(await answer.text()))
         finally:
             await client.dispose()

@@ -138,12 +138,46 @@ def tidy(items, page, url, clicks, links):
         }
         products.append({
             "number": number,
+            "id": id_of(item),
+            **({"detail_path": item["detailPath"]} if item.get("detailPath") else {}),
             "name": first(item, NAME_KEYS),
             "image": urljoin(page["url"], image_of(item)),
             "open_details": open_details(item, page, url, clicks, links),
             "details": details,
         })
     return products
+
+
+def one_product(answer):
+    """The product in the answer to a request for a single product, or None."""
+    layers = [answer]
+    for _ in range(3):
+        for layer in layers:
+            if is_product(layer):
+                return layer
+        layers = [v for layer in layers if isinstance(layer, dict)
+                  for v in layer.values() if isinstance(v, dict)]
+    return None
+
+
+def cards_named(page, name):
+    """The result cards with this name, those with exactly this name first."""
+    def longer(card):
+        return not re.match(r"\s*(\d{4}\b|$)", card["text"].split(name, 1)[1])
+    return sorted((e for e in page["elements"] if e["type"] == "clickable"
+                   and not e.get("in_popup") and name in e["text"]), key=longer)
+
+
+def pick_episode(details, season, episode=None):
+    """What a series has of one season, or of one episode. None when it has not."""
+    seasons = (details.get("resource") or {}).get("seasons") or []
+    found = next((s for s in seasons if s.get("se") == season), None)
+    if found is None or (episode and episode > found.get("maxEp", 0)):
+        return None
+    # The site only tells the qualities of a season as a whole, not per episode.
+    picked = {"season": season, "episodes": found.get("maxEp"),
+              "season_qualities": [r["resolution"] for r in found.get("resolutions") or []]}
+    return {**picked, "episode": episode} if episode else picked
 
 
 def request_body(sent):

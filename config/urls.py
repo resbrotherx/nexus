@@ -9,6 +9,9 @@ from drf_spectacular.views import (
     SpectacularRedocView,
 )
 
+handler404 = "nexus.errors.not_found"
+handler500 = "nexus.errors.server_error"
+
 urlpatterns = [
     path("api/nexus/", include("nexus.urls")),
     # OpenAPI schema (JSON) + Swagger UI + ReDoc

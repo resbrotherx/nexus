@@ -14,3 +14,11 @@ from django.core.wsgi import get_wsgi_application
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
 
 application = get_wsgi_application()
+
+# On a server, get the hidden browser ready now, so that the first request is fast.
+from django.conf import settings  # noqa: E402
+
+if not settings.NEXUS_LOCAL:
+    from nexus.browser_views import warm_up
+
+    warm_up()
