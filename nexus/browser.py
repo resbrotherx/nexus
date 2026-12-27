@@ -28,10 +28,13 @@ BROWSER_GONE = re.compile(r"closed|crashed|disconnected|ERR_(NETWORK_CHANGED|CON
 
 # Speed: what is remembered, and for how long (seconds).
 ANSWER_SECONDS = 60  # The same open or run request again.
-PRODUCT_SECONDS = 10 * 60  # The details of one product.
+PRODUCT_SECONDS = 10 * 60  # The details and the pop-up of one product.
+READY_SECONDS = 30 * 60  # How long an open page may be used.
+RENEW_SECONDS = 25 * 60  # The page that is kept ready is renewed before that.
 SENDER_SECONDS = 6 * 60 * 60  # How a site is asked directly.
 REFRESH_SECONDS = 15 * 60  # After this, that is renewed in the background.
-RECIPE_SECONDS = 15 * 60  # Where a site keeps its product list.
+RECIPE_SECONDS = 6 * 60 * 60  # Where a site keeps its product list.
+LIST_SECONDS = 5 * 60  # One page of a product list.
 FILE_SECONDS = 60 * 60  # Scripts and styles of the sites.
 DNS_SECONDS = 60
 MAX_FILES_BYTES = 80_000_000
@@ -261,6 +264,10 @@ async def url_allowed(url):
 class Visit:
     """One open page, with its network traffic."""
 
+    card_quiet = 0.6  # How long the page must be quiet after a card is clicked.
+    generation = None  # Which login it has. Only for pages that are kept open.
+    kept = False
+
     def __init__(self, page, url, token, files):
         self.page, self.url, self.token, self.files = page, url, token, files
         self.step = 1  # Goes up with every click.
@@ -432,7 +439,8 @@ class Visit:
         handle = await self.page.evaluate_handle("n => window.__apiElements[n - 1]", number)
         await handle.as_element().click(timeout=5000)
 
-    async def click(self, target):
+    async def click(self, target, until=None):
+        """Click, and wait until the page is quiet or has brought what is needed."""
         page = await self.read()
         item = self.find(page, target)
         if item is None and not (isinstance(target, str) and product_list.CLOSE_NOTICE.match(target)):
@@ -455,14 +463,18 @@ class Visit:
         self.step += 1
         try:
             if is_card:
-                await self.open_card(item, target)
-            else:
-                await self.press(item["id"])
+                return await self.open_card(item, target, until)
+            await self.press(item["id"])
         except PlaywrightTimeout:
             raise BrowserError(await self.why_not_clicked(target), 409) from None
-        await self.settle()
+        await self.wait_for(until)
 
-    async def open_card(self, item, target):
+    async def wait_for(self, until, quiet=0.35):
+        await self.settle(quiet=quiet, until=until)
+        if until and until():
+            await self.settle(quiet=0.1, limit=1)  # Time to show it on the page.
+
+    async def open_card(self, item, target, until=None):
         """Clicking the card does nothing; its button opens the pop-up.
 
         The site can reload its results after the first click, which closes the
@@ -473,13 +485,13 @@ class Visit:
                 "n => { const list = window.__apiElements;"
                 " return list.indexOf(list[n - 1].querySelector('button')) + 1 }", item["id"])
             await self.press(number or item["id"])
-            await self.settle(quiet=0.6)
+            await self.wait_for(until, self.card_quiet)
             page = await self.read()
             if page["popup"]:
                 return
             item = self.find(page, target) or item
 
-    async def type(self, text, into):
+    async def type(self, text, into, until=None):
         page = await self.close_notice(await self.read())
         boxes = [
             e for e in page["elements"]
@@ -492,7 +504,7 @@ class Visit:
         handle = await self.page.evaluate_handle("n => window.__apiElements[n - 1]", box["id"])
         await handle.as_element().fill(text, timeout=5000)
         await handle.as_element().press("Enter")
-        await self.settle()
+        await self.wait_for(until)
 
     async def why_not_clicked(self, target):
         page = await self.read()
@@ -520,11 +532,20 @@ class BrowserManager:
         self.loop = None
         self.start_lock = threading.Lock()
         self.browser = self.playwright = self.launch_lock = self.free = None
+        self.generation = 0
         self.signed_in = {}  # Per site: what the last opened page showed.
         self.login_lock = None
         self.answers = Memory(ANSWER_SECONDS, limit=50)
         self.recipes = Memory(RECIPE_SECONDS, limit=50)
         self.details = Memory(PRODUCT_SECONDS, limit=300)
+        self.popups = Memory(PRODUCT_SECONDS, limit=100)
+        self.lists = Memory(LIST_SECONDS, limit=100)
+        self.looked = Memory(READY_SECONDS)  # Per site: signed in, as seen lately.
+        self.ready_site = None
+        self.ready = self.preparing = None  # A page of the site, open and waiting.
+        self.renew_timer = None
+        self.series = None  # The last series that was opened, and its page.
+        self.awaited = False
         self.senders = Memory(SENDER_SECONDS, limit=20)
         self.sender_lock = self.renewal = None
         self.files = Memory(FILE_SECONDS, limit=500)
@@ -544,8 +565,10 @@ class BrowserManager:
             raise BrowserError(str(e).split("\nCall log")[0], 502) from e
 
     def forget_answers(self):
-        for memory in (self.answers, self.recipes, self.details, self.senders):
+        for memory in (self.answers, self.recipes, self.details, self.popups,
+                       self.lists, self.looked, self.senders):
             memory.values.clear()
+        self.generation += 1  # The ready page still has the old login.
 
     @staticmethod
     def key(*parts):
@@ -603,6 +626,119 @@ class BrowserManager:
             finally:
                 await context.close()
 
+    # -- A page that is kept ready -----------------------------------------
+
+    @contextlib.asynccontextmanager
+    async def search(self, url, words, product_id=None):
+        """The search results at this url. Typed into the ready page if there is one,
+        because loading the whole site again takes seconds."""
+        if self.preparing and not self.preparing.done() and not self.awaited:
+            self.awaited = True  # Only one request can use it, so the others go on.
+            try:
+                await asyncio.wait([self.preparing])
+            finally:
+                self.awaited = False
+        visit, self.ready = self.ready, None
+        try:
+            if visit and await self.typed(visit, url, words, product_id):
+                async with self.free:
+                    yield visit
+                    if logins.saved_file(url).exists() and visit.generation == self.generation:
+                        with contextlib.suppress(PlaywrightError):
+                            await self.look_after_login(url, visit.page)
+            else:
+                async with self.visit(url, "") as visit_now:
+                    yield visit_now
+        finally:
+            if visit and not visit.kept:
+                await self.close(visit)
+            self.prepare_soon(url)
+
+    @staticmethod
+    async def close(visit):
+        with contextlib.suppress(PlaywrightError):
+            await visit.page.context.close()
+
+    async def keep(self, visit, product_id):
+        """Keep the page of a series open: its next episode is then one click away."""
+        old, self.series = self.series, (product_id, visit)
+        visit.kept = True
+        if old:
+            await self.close(old[1])
+
+    async def another_episode(self, url, product, se, ep):
+        """The episode from the page that is still open, or None."""
+        if self.series is None or self.series[0] != product["id"]:
+            return None
+        (_, visit), self.series = self.series, None  # For one request at a time.
+        with contextlib.suppress(BrowserError, PlaywrightError):
+            if self.usable(visit, url):
+                async with self.free:
+                    await self.choose_episode(visit, se, ep)
+                    answer = await self.popup_of(visit, product)
+                if answer["popup"]:
+                    await self.keep(visit, product["id"])
+                    return answer
+        await self.close(visit)
+        return None
+
+    def page_for(self, url, token):
+        """The page at this url: quickly on the ready page when it is only a search there."""
+        parts = urlsplit(url)
+        query = parse_qsl(parts.query)
+        if (not token and site_of(url) == self.ready_site and parts.path in ("", "/")
+                and [k for k, _ in query] == ["q"] and query[0][1].strip()):
+            return self.search(url, query[0][1])
+        return self.visit(url, token)
+
+    def usable(self, visit, url):
+        return (visit.generation == self.generation and same_site(visit.url, url)
+                and time.monotonic() - visit.made < READY_SECONDS)
+
+    async def typed(self, visit, url, words, product_id):
+        """Search on the ready page. False when it cannot be used."""
+        if not self.usable(visit, url):
+            return False
+        visit.url = url
+        try:
+            await visit.type(words, "search", until=product_id and (lambda: any(
+                product_id in json.dumps(c["response"]) for c in visit.calls())))
+        except (BrowserError, PlaywrightError):
+            return False
+        return True
+
+    async def prepare(self, url):
+        """Open the site in the background, for the next request."""
+        with contextlib.suppress(BrowserError, PlaywrightError):
+            await self.check(url, "")
+            await self.launch()
+            generation = self.generation
+            context = await self.browser.new_context(
+                accept_downloads=False, storage_state=logins.load(url))
+            try:
+                visit = Visit(await context.new_page(), url, "", self.files)
+                visit.generation, visit.made = generation, time.monotonic()
+                visit.card_quiet = 0.3  # Everything on the page has loaded by then.
+                await visit.prepare()
+                await visit.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                await visit.settle(quiet=1)
+                if logins.saved_file(url).exists() and generation == self.generation:
+                    await self.look_after_login(url, visit.page)
+            except BaseException:
+                await context.close()
+                raise
+            old, self.ready, self.ready_site = self.ready, visit, site_of(url)
+            if old:
+                await self.close(old)
+            if self.renew_timer:
+                self.renew_timer.cancel()
+            self.renew_timer = asyncio.get_running_loop().call_later(
+                RENEW_SECONDS, self.prepare_soon, url)
+
+    def prepare_soon(self, url):
+        if self.preparing is None or self.preparing.done():
+            self.preparing = asyncio.ensure_future(self.prepare(url))
+
     # -- Saved logins ------------------------------------------------------
 
     async def login(self, action, url, state=None):
@@ -621,6 +757,7 @@ class BrowserManager:
         """Note whether the page is signed in, and keep the newest login."""
         signed_in = await sign_in_button(page) is None
         self.signed_in[site_of(url)] = signed_in
+        self.looked.set(site_of(url), signed_in)
         if signed_in:
             logins.remember_signed_in(url)
             logins.save(url, await page.context.storage_state(indexed_db=True))
@@ -674,8 +811,9 @@ class BrowserManager:
 
     async def login_status(self, url):
         saved = logins.saved_file(url).exists()
+        signed_in = saved and (self.looked.get(site_of(url)) or await self.still_signed_in(url))
         return {"window_open": logins.window_process(url) is not None,
-                "login_saved": saved, "signed_in": saved and await self.still_signed_in(url),
+                "login_saved": saved, "signed_in": signed_in,
                 "login_expires": logins.expires(url)}
 
     async def send_login(self, url):
@@ -765,7 +903,8 @@ class BrowserManager:
         key = self.key("open", url, token)
         answer = self.answers.get(key)
         if answer is None:
-            async with self.visit(url, token) as visit:
+            await self.check(url, token)
+            async with self.page_for(url, token) as visit:
                 answer = await visit.close_notice(await visit.read())
             self.answers.set(key, answer)
         return answer
@@ -775,7 +914,10 @@ class BrowserManager:
         key = self.key("run", url, clicks, contains, token)
         answer = self.answers.get(key)
         if answer is None:
-            async with self.visit(url, token) as visit:
+            await self.check(url, token)
+            # Without clicks, the requests of the loading page itself are wanted.
+            opened = self.page_for(url, token) if clicks else self.visit(url, token)
+            async with opened as visit:
                 await visit.do(clicks)
                 if contains and not visit.calls(contains):
                     await visit.settle(quiet=5, limit=5, until=lambda: visit.calls(contains))
@@ -793,7 +935,21 @@ class BrowserManager:
         """
         await self.check(url, token)
         key = self.key("products", url, clicks, token)
+        page_key = self.key("list", key, number)
+        result = self.lists.get(page_key)
+        if result is None:
+            result = await self.list_products(key, url, clicks, number, token)
+            if result["products"]:
+                self.lists.set(page_key, result)
+        return result
+
+    async def list_products(self, key, url, clicks, number, token):
+        words = dict(parse_qsl(urlsplit(url).query)).get("q", "") if not clicks else ""
+        # Every search of a site is asked for in the same way, with other words.
+        search_key = self.key("search", url.split("?")[0].rstrip("/"), token)
         recipe = self.recipes.get(key)
+        if recipe is None and words:
+            recipe = self.other_words(self.recipes.get(search_key), words, url)
         answer = None
         if recipe:
             with contextlib.suppress(PlaywrightError, BrowserError):
@@ -803,19 +959,36 @@ class BrowserManager:
             if recipe is None:
                 return {"count": 0, "page": number, "has_more": False, "products": []}
             self.recipes.set(key, recipe)
+            if words:
+                self.recipes.set(search_key, {**recipe, "words": words})
             answer = recipe["call"]["response"]
             if number > 1:
                 answer = await self.ask(recipe, number, url, token)
         items = product_list.products_in({**recipe["call"], "response": answer})
+        page = recipe["page"]
+        if page is None:  # Not opened, but it shows a card with the name of each.
+            page = {"url": url, "elements": [
+                {"type": "clickable", "text": product_list.first(i, product_list.NAME_KEYS)}
+                for i in items] if number == 1 else []}
         total = product_list.paging_value(answer, product_list.TOTAL_KEYS)
         more = product_list.paging_value(answer, product_list.MORE_KEYS)
         return {
             "count": len(items) if total is None else total,
             "page": number,
             "has_more": bool(more),
-            "products": product_list.tidy(
-                items, recipe["page"], url, clicks, list(recipe["links"])),
+            "products": product_list.tidy(items, page, url, clicks, list(recipe["links"])),
         }
+
+    @staticmethod
+    def other_words(recipe, words, url):
+        """What was learned from one search, for other words. None when that cannot be."""
+        if recipe is None:
+            return None
+        call = recipe["call"]
+        changed = product_list.for_words(call["url"], call["sent"], recipe["words"], words)
+        if changed is None:
+            return None
+        return {**recipe, "call": {**call, "url": changed[0], "sent": changed[1]}, "page": None}
 
     async def product(self, url, address, value):
         """One product, asked for directly, the way the site's own page asks."""
@@ -875,27 +1048,36 @@ class BrowserManager:
         with contextlib.suppress(BrowserError, PlaywrightError):
             await self.sender(url, address, renew=True)
 
-    async def open_product(self, url, product, se=None, ep=None):
-        """Open the page, click the product with this id, and choose its episode."""
+    async def open_product(self, url, words, product, se=None, ep=None):
+        """Search, click the product with this id, and choose its episode."""
         key = self.key("open_product", url, product["id"], se, ep)
-        answer = self.answers.get(key)
+        answer = self.popups.get(key)
         if answer:
             return answer
-        async with self.visit(url, "") as visit:
-            await self.click_product(visit, product)
-            if se is not None:
-                await self.choose_episode(visit, se, ep)
-            page = await visit.read()
-            # Of every kind of request about this product, the newest answer.
-            newest = {}
-            for call in visit.network:
-                if product["id"] in call["url"] or self.is_about(call, product["id"]):
-                    newest[urlsplit(call["url"]).path] = call
-            calls = [{k: v for k, v in c.items() if k != "sent"} for c in newest.values()]
-        answer = {"url": page["url"], "network_count": len(calls), "network": calls,
-                  "popup": page["popup"]}
-        self.answers.set(key, answer)
+        answer = await self.another_episode(url, product, se, ep) if se is not None else None
+        if answer is None:
+            async with self.search(url, words, product["id"]) as visit:
+                await self.click_product(visit, product)
+                if se is not None:
+                    await self.choose_episode(visit, se, ep)
+                answer = await self.popup_of(visit, product)
+                if se is not None and answer["popup"] and visit.generation is not None:
+                    await self.keep(visit, product["id"])
+        if answer["popup"]:
+            self.popups.set(key, answer)
         return answer
+
+    @staticmethod
+    async def popup_of(visit, product):
+        page = await visit.read()
+        # Of every kind of request about this product, the newest answer.
+        newest = {}
+        for call in visit.network:
+            if product["id"] in call["url"] or BrowserManager.is_about(call, product["id"]):
+                newest[urlsplit(call["url"]).path] = call
+        calls = [{k: v for k, v in c.items() if k != "sent"} for c in newest.values()]
+        return {"url": page["url"], "network_count": len(calls), "network": calls,
+                "popup": page["popup"]}
 
     @staticmethod
     def is_about(call, product_id):
@@ -918,7 +1100,7 @@ class BrowserManager:
                 await asyncio.sleep(0.25)
             if place >= len(cards):
                 break
-            await visit.click(cards[place]["id"])
+            await visit.click(cards[place]["id"], until=opened)
             if not opened():
                 await visit.settle(quiet=2, limit=5, until=opened)
             if any(self.is_about(c, product["id"]) for c in opened()):
@@ -931,18 +1113,26 @@ class BrowserManager:
         raise BrowserError("The site's search does not show this product, so it cannot be "
                            "clicked. The product API can still show its details.", 404)
 
-    async def choose_episode(self, visit, se, ep):
+    @staticmethod
+    async def choose_episode(visit, se, ep):
+        def chosen():
+            """Whether the newest request for an episode is for this one, and answered."""
+            for call in reversed(visit.network):
+                sent = dict(parse_qsl(urlsplit(call["url"]).query))
+                if {"se", "ep"} <= sent.keys():
+                    return (sent["se"], sent["ep"]) == (str(se), str(ep)) \
+                        and bool(call["response"] or call.get("note"))
+            return False
+
         page = await visit.read()
         shown = next((e["text"] for e in page["elements"] if e.get("in_popup")
                       and re.fullmatch(r"Season \d+", e["text"])), None)
         if shown and shown != f"Season {se}":
-            await visit.do([shown, f"Season {se}"])
-        await visit.click(str(ep))
-        wanted = {("se", str(se)), ("ep", str(ep))}
-        last = next((q for q in (set(parse_qsl(urlsplit(c["url"]).query))
-                                 for c in reversed(visit.network))
-                     if {"se", "ep"} <= {k for k, _ in q}), set())
-        if not wanted <= last:
+            await visit.click(shown)
+            await visit.click(f"Season {se}", until=chosen)
+        if not chosen():
+            await visit.click(str(ep), until=chosen)
+        if not chosen():
             raise BrowserError("The site did not open this episode. Try again.", 502)
 
     async def learn_headers(self, url, address):

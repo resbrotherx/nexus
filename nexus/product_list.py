@@ -95,6 +95,18 @@ def for_page(url, sent, page):
     return urlunsplit(parts._replace(query=urlencode(query))), sent
 
 
+def for_words(url, sent, old, new):
+    """The same request, searching for other words. None when it does not hold the old ones."""
+    if isinstance(sent, dict) and old in sent.values():
+        return url, {k: new if v == old else v for k, v in sent.items()}
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    if not old or old not in query.values():
+        return None
+    query = {k: new if v == old else v for k, v in query.items()}
+    return urlunsplit(parts._replace(query=urlencode(query))), sent
+
+
 def notice_button(page):
     """The button that closes a notice covering the page, if there is one."""
     return next((
@@ -125,7 +137,7 @@ def open_details(product, page, url, clicks, links):
     query = dict(parse_qsl(parts.query, keep_blank_values=True))
     if "q" not in query:
         return None
-    url = urlunsplit(parts._replace(query=urlencode({**query, "q": name})))
+    url = urlunsplit(parts._replace(query=urlencode({**query, "q": search_words(name)})))
     return {"url": url, "clicks": [*clicks, name], "filter": product_id}
 
 

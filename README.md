@@ -27,9 +27,10 @@ One product is a `GET`, with the fields in the address:
 ```
 
 Send `subjectId`, `detailPath` or both, from `products`. `se` and `ep` are optional.
-The answer has the details, the pop-up, file sizes and subtitles. It takes about 7
-seconds, because Nexus clicks through the real site. If the pop-up cannot be opened,
-the details still come, and `popup_error` says why.
+The answer has the details, the pop-up, file sizes and subtitles. That takes a few
+seconds the first time, because Nexus clicks through the real site. Add
+`details_only=true` for only the details, which is very fast. If the pop-up cannot be
+opened, the details still come, and `popup_error` says why.
 
 Every error is JSON: `{"success": false, "error": "what went wrong"}`.
 

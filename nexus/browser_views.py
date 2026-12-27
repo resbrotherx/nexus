@@ -95,6 +95,10 @@ class ProductSerializer(serializers.Serializer):
         required=False, min_value=0, help_text="Season. Optional. 0 for a film.")
     ep = serializers.IntegerField(
         required=False, min_value=0, help_text="Episode. Optional. 0 for a film.")
+    details_only = serializers.BooleanField(
+        required=False, default=False,
+        help_text="true: only the details, which is very fast. Without it, also the pop-up, "
+                  "file sizes and subtitles.")
 
     def to_internal_value(self, data):
         if isinstance(data, dict):
@@ -185,6 +189,8 @@ def warm_up():
     def work():
         with contextlib.suppress(Exception):  # The first request simply does it then.
             manager.run(manager.sender(with_search(SITE, "a"), PRODUCT_BY["subjectId"]))
+            manager.run(manager.prepare(with_search(SITE, "a")))
+            manager.run(manager.products(with_search(SITE, "love"), [], 1))
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -206,8 +212,8 @@ async def find_product(data):
 @browser_api(
     ProductSerializer,
     "Get one product by its subjectId, its detailPath, or both, with its pop-up, file "
-    "sizes and subtitles. Each item in products shows them. Takes about 7 seconds, as "
-    "Nexus clicks through the real site. For example: "
+    "sizes and subtitles. Each item in products shows them. Takes a few seconds the first "
+    "time, as Nexus clicks through the real site. For example: "
     "?subjectId=2718124161808976184&se=2&ep=12",
     method="GET")
 def browser_product(data):
@@ -216,12 +222,14 @@ def browser_product(data):
         # Without other people's posts.
         details = {k: v for k, v in product["details"].items() if k != "postList"}
         answer = {**product, **({"selected": selected} if selected else {}), "details": details}
+        if data["details_only"]:
+            return answer
         se = data.get("se")
-        url = with_search(SITE, product_list.search_words(product["name"]))
+        words = product_list.search_words(product["name"])
         try:
             async with asyncio.timeout(CLICK_SECONDS):
                 answer |= await manager.open_product(
-                    url, product, se, data.get("ep", 1) if se else None)
+                    with_search(SITE, words), words, product, se, data.get("ep", 1) if se else None)
         except (BrowserError, PlaywrightTimeout, TimeoutError) as e:
             # The details are still good without the pop-up.
             answer |= {"popup": None, "network_count": 0, "network": [], "popup_error":

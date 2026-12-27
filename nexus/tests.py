@@ -176,6 +176,67 @@ class ClickProductTests(SimpleTestCase):
         self.assertEqual(self.open([[], [], self.answer("27")]), [1, 1, 2])
 
 
+class ReadyPageTests(SimpleTestCase):
+    def used(self, **changes):
+        """Whether the ready page is used for a search."""
+        browsers = BrowserManager()
+        visit = mock.MagicMock(url="https://a.com/?q=a", generation=0, made=browser.time.monotonic())
+        visit.type = mock.AsyncMock(side_effect=changes.pop("error", None))
+        for name, value in changes.items():
+            setattr(visit, name, value)
+        return asyncio.run(browsers.typed(visit, "https://a.com/?q=hope", "hope", "27"))
+
+    def test_only_a_good_ready_page_is_used(self):
+        self.assertTrue(self.used())
+        self.assertFalse(self.used(url="https://b.com"))
+        self.assertFalse(self.used(generation=-1))  # From before a new login.
+        self.assertFalse(self.used(made=browser.time.monotonic() - browser.READY_SECONDS - 1))
+        self.assertFalse(self.used(error=PlaywrightError("The browser is gone")))
+
+
+class NextEpisodeTests(SimpleTestCase):
+    def next(self, product_id="27", generation=0, error=None):
+        """The answer from the open page, and whether that page is still kept."""
+        browsers = BrowserManager()
+        visit = mock.MagicMock(url="https://a.com", generation=generation, made=browser.time.monotonic())
+        visit.page.context.close = mock.AsyncMock()
+
+        async def work():
+            browsers.free = asyncio.Semaphore(1)
+            browsers.series = ("27", visit)
+            with mock.patch.object(browsers, "choose_episode", mock.AsyncMock(side_effect=error)), \
+                    mock.patch.object(browsers, "popup_of", mock.AsyncMock(return_value={"popup": "P"})):
+                return await browsers.another_episode("https://a.com", {"id": product_id}, 1, 2)
+        return asyncio.run(work()), browsers.series is not None
+
+    def test_the_open_page_is_used_for_the_same_series_only(self):
+        self.assertEqual(self.next(), ({"popup": "P"}, True))
+        self.assertEqual(self.next(product_id="5"), (None, True))
+
+    def test_a_bad_page_is_closed_and_not_used(self):
+        self.assertEqual(self.next(generation=-1), (None, False))
+        self.assertEqual(self.next(error=PlaywrightError("gone")), (None, False))
+
+
+class OtherWordsTests(SimpleTestCase):
+    def test_a_search_is_reused_for_other_words(self):
+        swap = product_list.for_words
+        self.assertEqual(swap("https://a.com/s", {"keyword": "love", "page": 1}, "love", "hope"),
+                         ("https://a.com/s", {"keyword": "hope", "page": 1}))
+        self.assertEqual(swap("https://a.com/s?k=love&n=9", None, "love", "the hope"),
+                         ("https://a.com/s?k=the+hope&n=9", None))
+        self.assertIsNone(swap("https://a.com/s?n=9", {"page": 1}, "love", "hope"))
+
+    def test_details_only_does_not_open_the_popup(self):
+        product = {"id": "27", "detail_path": "a", "name": "N", "image": None, "details": {"x": 1}}
+        with mock.patch.object(manager, "with_login", lambda url, work: work()), \
+                mock.patch.object(manager, "run", lambda c: (asyncio.run(c), {})), \
+                mock.patch.object(manager, "product", mock.AsyncMock(return_value=product)), \
+                mock.patch.object(manager, "open_product", mock.AsyncMock()) as clicked:
+            answer = self.client.get("/api/nexus/product/?subjectId=27&details_only=true").json()
+        self.assertEqual((answer["details"], "popup" in answer, clicked.await_count), ({"x": 1}, False, 0))
+
+
 class FindTests(SimpleTestCase):
     def test_a_card_per_season_is_found_after_the_full_name(self):
         page = {"elements": [
@@ -294,13 +355,13 @@ class ProductInputTests(SimpleTestCase):
         return serializer.validated_data
 
     def test_all_spellings_mean_the_same(self):
-        wanted = {"subjectId": "27", "detailPath": "a-b", "se": 2, "ep": 3}
+        wanted = {"subjectId": "27", "detailPath": "a-b", "se": 2, "ep": 3, "details_only": False}
         self.assertEqual(self.read(subjectId="27", detailPath="a-b", se="2", ep="3"), wanted)
         self.assertEqual(self.read(id="27", detail_path="a-b", season=2, episode=3), wanted)
 
     def test_film_has_season_zero(self):
         self.assertEqual(self.read(subjectId="27", se="0", ep="0", detailPath=""),
-                         {"subjectId": "27"})
+                         {"subjectId": "27", "details_only": False})
 
     def test_codecs_are_accepted(self):
         self.assertEqual(self.read(**{"subjectId": "27", "supportCodecs[h264]": "1"})["subjectId"], "27")
